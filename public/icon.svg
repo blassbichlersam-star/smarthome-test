@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="shBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14b8a6"/>
+      <stop offset="52%" stop-color="#0f766e"/>
+      <stop offset="100%" stop-color="#0c4f4b"/>
+    </linearGradient>
+    <radialGradient id="shSheen" cx="150" cy="110" r="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shGlow" x1="270" y1="226" x2="326" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#shBg)"/>
+  <rect width="512" height="512" rx="116" fill="url(#shSheen)"/>
+  <rect x="6" y="6" width="500" height="500" rx="110" stroke="#99f6e4" stroke-opacity="0.22" stroke-width="4"/>
+  <path
+    d="M256 102L96 238C92.5 241 94.6 247 99.2 247H144V372C144 386.36 155.64 398 170 398H342C356.36 398 368 386.36 368 372V247H412.8C417.4 247 419.5 241 416 238L256 102Z"
+    fill="#f8fafc"
+    stroke="#f8fafc"
+    stroke-width="10"
+    stroke-linejoin="round"
+  />
+  <rect x="194" y="236" width="50" height="50" rx="10" fill="#0f766e"/>
+  <rect x="268" y="236" width="50" height="50" rx="10" fill="url(#shGlow)"/>
+  <rect x="194" y="310" width="50" height="50" rx="10" fill="#0f766e"/>
+  <rect x="268" y="310" width="50" height="50" rx="10" fill="#0f766e"/>
+</svg>

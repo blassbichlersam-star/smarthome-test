@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smarthome</title>
+<meta name="description" content="Smart-Home-Plattform für ESP32, ESP8266, Raspberry Pi Pico, Arduino, MQTT, BLE, Automationen und OTA.">
+<meta property="og:title" content="Smarthome">
+<meta property="og:description" content="Smart-Home-Plattform für Mikrocontroller, BLE-Geräte, Szenen, Automationen, Energie und OTA.">
+<meta name="theme-color" content="#090d14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Smarthome">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="offlineBanner" class="app-offline-bar" role="status" aria-live="polite" hidden></div>
+
+<main id="setup" hidden>
+  <div class="login-shell">
+    <div class="login-top">
+      <div class="brand" id="setupBrand"></div>
+      <button id="setupTheme" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
+    </div>
+    <form id="setupForm">
+      <div class="login-head">
+        <h1>Ersteinrichtung</h1>
+        <p class="muted">Erstes Administratorkonto für dieses produktive SmartHome-System anlegen.</p>
+      </div>
+      <label>Administratorname<input name="name" autocomplete="username" value="admin" maxlength="40" required></label>
+      <div class="field-group">
+        <label for="setup-pass">Passwort</label>
+        <div class="pw-wrap">
+          <input id="setup-pass" name="password" type="password" autocomplete="new-password" minlength="10" placeholder="Neues Passwort eingeben" aria-describedby="setup-pass-hint" required>
+          <button type="button" class="ghost pw-toggle" aria-pressed="false" aria-label="Passwort anzeigen"></button>
+        </div>
+        <span id="setup-pass-hint" class="field-hint">Mindestens 10 Zeichen</span>
+      </div>
+      <div class="field-group">
+        <label for="setup-confirm">Passwort wiederholen</label>
+        <div class="pw-wrap">
+          <input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" minlength="10" placeholder="Passwort nochmals eingeben" required>
+          <button type="button" class="ghost pw-toggle" aria-pressed="false" aria-label="Passwort anzeigen"></button>
+        </div>
+      </div>
+      <p id="setupErr" class="err" role="alert"></p>
+      <button class="primary full" type="submit">Administrator einrichten</button>
+    </form>
+  </div>
+</main>
+
+<main id="login" hidden>
+  <div class="login-shell">
+    <div class="login-top">
+      <div class="brand" id="loginBrand"></div>
+      <button id="loginTheme" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
+    </div>
+    <form id="loginForm">
+      <div class="login-head">
+        <h1>Anmelden</h1>
+        <p class="muted">Steuerzentrale für Mikrocontroller, BLE, MQTT und Automationen.</p>
+      </div>
+      <label>Benutzername<input name="name" autocomplete="username" placeholder="Benutzername" required></label>
+      <div class="field-group">
+        <label for="login-pass">Passwort</label>
+        <div class="pw-wrap">
+          <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Passwort eingeben" required>
+          <button type="button" class="ghost pw-toggle" aria-pressed="false" aria-label="Passwort anzeigen"></button>
+        </div>
+      </div>
+      <p id="loginErr" class="err" role="alert"></p>
+      <button class="primary full" type="submit">Anmelden</button>
+    </form>
+  </div>
+</main>
+
+<div id="app" hidden>
+  <header id="topbar" class="topbar">
+    <button id="logoHome" type="button" class="brand-link" aria-label="Smarthome – zum Dashboard"></button>
+    <span class="topbar-crumb" id="topbarCrumb"></span>
+    <span class="sp"></span>
+    <button id="pairingTopbarBtn" type="button" class="pairing-topbar-btn sm" hidden></button>
+    <span class="topbar-user" id="topbarUser"></span>
+    <button id="pwaInstallBtn" type="button" class="ghost sm" hidden></button>
+    <button id="langToggle" type="button" class="ghost sm" aria-label="Sprache wechseln">DE</button>
+    <button id="themeToggle" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
+  </header>
+
+  <div class="shell-body">
+    <nav id="nav" aria-label="Hauptnavigation"></nav>
+    <main id="view" tabindex="-1"></main>
+  </div>
+
+  <aside id="optionsDock" class="options-dock" aria-label="Seitenoptionen"></aside>
+</div>
+
+<div id="a11yLive" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<div id="settingsOverlay" class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settingsOverlayTitle" hidden></div>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/icons.js"></script>
+<script src="/i18n.js"></script>
+<script src="/board-editor.js"></script>
+<script src="/views-extra.js"></script>
+<script type="module" src="/webserial-mcu.js"></script>
+<script src="/theme-manager.js"></script>
+<script src="/dashboard-layout.js"></script>
+<script src="/dashboard-hub.js"></script>
+<script src="/modules-settings.js"></script>
+<script src="/flow-editor.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
