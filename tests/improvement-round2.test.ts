@@ -396,7 +396,7 @@ test("round2 frontend & server wiring checks", () => {
   assert.match(appJs, /max\.\s*\$\{devLogsMax\}\s*Einträge gespeichert/);
 
   // Service worker bumped
-  assert.match(swJs, /smarthome-shell-v11/);
+  assert.match(swJs, /smarthome-shell-v12/);
 
   // Strict device trigger semantics on server
   assert.match(indexTs, /in_device_reconnected/);

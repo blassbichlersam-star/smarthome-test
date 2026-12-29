@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,36 +27,12 @@ import { BleSimulatorManager } from "../test-suite/simulators/ble-sim.js";
 import { McuSimulatorManager } from "../test-suite/simulators/mcu-sim.js";
 
 async function startEphemeralServer(envOverrides: Record<string, string>) {
-  const port = 33000 + Math.floor(Math.random() * 10000);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-test-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      SMARTHOME_DATA_DIR: dataDir,
-      ...envOverrides,
-    },
-    stdio: "ignore",
+  const { proc, baseUrl, port } = await spawnTestServer({
+    ...process.env,
+    SMARTHOME_DATA_DIR: dataDir,
+    ...envOverrides,
   });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const r = await fetch(`${baseUrl}/api/auth/config`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {
-      // retry
-    }
-  }
-  assert.equal(ready, true, `Server failed to start on ${baseUrl}`);
 
   return {
     baseUrl,
@@ -134,7 +111,7 @@ test("production startup rejects short or default admin passwords and allows fir
 test("server process aborts cleanly in production with unsafe SMARTHOME_ADMIN_PASSWORD and starts cleanly when unset", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-unsafe-pw-"));
   try {
-    const res = spawnSync("npx", ["tsx", "server/index.ts"], {
+    const res = spawnSync(process.execPath, ["--import", "tsx", "server/index.ts"], {
       cwd: process.cwd(),
       env: { ...process.env, NODE_ENV: "production", SMARTHOME_DATA_DIR: tmpDir, SMARTHOME_ADMIN_PASSWORD: "admin123456", PORT: "0" },
       encoding: "utf8",
@@ -499,6 +476,26 @@ test("end-to-end test-suite simulation: BLE + MCU + dual-group sync + WS + RBAC 
     const flurSwitch = flurCheck.bundles.find((b) => b.id === mcuBundle.id);
     assert.equal(flurSwitch?.state?.on, true);
     assert.equal(flurSwitch?.online, true);
+
+    // Direct pin actions use the same set/ACK protocol as the generated firmware.
+    const pinFlow = await fetch(`${srv.baseUrl}/api/flows`, {
+      method: "POST", headers: hdrs,
+      body: JSON.stringify({
+        name: "Pin-Test",
+        nodes: [{ id: "m", type: "in_manual" }, { id: "o", type: "out_pin_reset", config: { device_id: createdMcu.device.id, pin: 4 } }],
+        edges: [{ from: "m", to: "o" }],
+      }),
+    });
+    const pinFlowId = (await pinFlow.json()).flow.id;
+    const runPin = async () => (await fetch(`${srv.baseUrl}/api/flows/${pinFlowId}/run`, {
+      method: "POST", headers: hdrs, body: JSON.stringify({ dry_run: false }),
+    })).json();
+    mcuSim.setFaultMode(esp.id, "fail_exec");
+    assert.equal((await runPin()).failed_outputs, 1);
+    assert.equal(mcuSim.get(esp.id)?.pin_states[4], 255);
+    mcuSim.setFaultMode(esp.id, "none");
+    assert.equal((await runPin()).executed_outputs, 1);
+    assert.equal(mcuSim.get(esp.id)?.pin_states[4], 0);
 
     // Fault injection on MCU -> offline across both groups -> reconnect -> online again
     await mcuSim.injectFault(bridge, esp.id, false, "Simulierter WLAN-Abbruch");

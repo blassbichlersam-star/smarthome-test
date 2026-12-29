@@ -1,4 +1,4 @@
-const CACHE_NAME = "smarthome-shell-v11";
+const CACHE_NAME = "smarthome-shell-v12";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -14,99 +14,57 @@ const SHELL_ASSETS = [
   "/board-editor.js",
   "/views-extra.js",
   "/app.js",
+  "/webserial-mcu.js",
+  "/vendor/esptool.mjs",
   "/icon.svg",
   "/favicon.ico",
   "/apple-touch-icon.png",
   "/manifest.webmanifest",
-  "/pwa-192x192.png"
+  "/pwa-192x192.png",
+  "/pwa-512x512.png",
+  "/pwa-maskable-512x512.png",
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) =>
-        Promise.all(
-          SHELL_ASSETS.map((asset) =>
-            fetch(new Request(asset, { cache: "no-store" }))
-              .then((resp) => (resp.ok ? cache.put(asset, resp) : undefined))
-              .catch(() => undefined),
-          ),
-        ),
-      )
-      .then(() => self.skipWaiting()),
-  );
+  // Keep the previous worker active if the new shell cannot be installed in full.
+  event.waitUntil(caches.open(CACHE_NAME)
+    .then((cache) => cache.addAll(SHELL_ASSETS.map((path) => new Request(path, { cache: "reload" }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+  event.waitUntil(caches.keys()
+    .then((keys) => Promise.all(keys
+      .filter((key) => /^smarthome-shell-v\d+$/.test(key) && key !== CACHE_NAME)
+      .map((key) => caches.delete(key))))
+    .then(() => self.clients.claim()));
 });
 
+async function fetchShell(request, key) {
+  try {
+    const response = await fetch(request, { cache: "no-store" });
+    if (response.status === 200 && !response.redirected) {
+      // Storage failure must not turn a successful network request into an error.
+      await caches.open(CACHE_NAME).then(c => c.put(key, response.clone())).catch(() => {});
+    }
+    return response;
+  } catch {
+    const cached = await caches.open(CACHE_NAME).then(c => c.match(key)).catch(() => null);
+    return cached || new Response("Offline – Datei nicht verfügbar.", { status: 503 });
+  }
+}
+
 self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  if (req.method !== "GET") return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/") || url.pathname === "/install.sh") {
-    return;
-  }
-
-  if (req.mode === "navigate") {
-    event.respondWith(
-      fetch(req, { cache: "no-store" })
-        .then((resp) => {
-          if (resp.ok) {
-            const clone = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put("/index.html", clone)).catch(() => {});
-          }
-          return resp;
-        })
-        .catch(() => caches.match("/index.html")),
-    );
-    return;
-  }
-
-  // Network-first for JS, CSS, JSON/manifest so updates appear immediately while offline fallback still works
-  const isCodeOrManifest = /\.(js|css|html|webmanifest)$/i.test(url.pathname) || url.pathname === "/";
-  if (isCodeOrManifest) {
-    event.respondWith(
-      fetch(req, { cache: "no-store" })
-        .then((resp) => {
-          if (resp.ok) {
-            const clone = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
-          }
-          return resp;
-        })
-        .catch(() => caches.match(req)),
-    );
-    return;
-  }
-
-  // Stale-while-revalidate for static icons/images
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const net = fetch(req)
-        .then((resp) => {
-          if (resp.ok) {
-            const clone = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
-          }
-          return resp;
-        })
-        .catch(() => cached);
-      if (cached) {
-        event.waitUntil(net.catch(() => {}));
-        return cached;
-      }
-      return net;
-    }),
-  );
+  const request = event.request;
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/")) return;
+  // Only public application assets can enter this cache. Downloads, installer
+  // scripts and unknown navigations must never replace the offline landing page.
+  const navigation = request.mode === "navigate" && ["/", "/index.html", "/boards", "/boards/"].includes(url.pathname);
+  if (!navigation && !SHELL_ASSETS.includes(url.pathname)) return;
+  const key = navigation || url.pathname === "/" ? "/index.html" : url.pathname;
+  event.respondWith(fetchShell(request, key));
 });
 
 self.addEventListener("push", (event) => {

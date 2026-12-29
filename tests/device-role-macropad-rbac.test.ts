@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,36 +14,12 @@ interface RunningServer {
 }
 
 async function startServer(existingDataDir?: string): Promise<RunningServer> {
-  const port = 36000 + Math.floor(Math.random() * 10000);
   const dataDir = existingDataDir || fs.mkdtempSync(path.join(os.tmpdir(), "sh-dev-role-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      SMARTHOME_DATA_DIR: dataDir,
-      SMARTHOME_ADMIN_PASSWORD: "RoleTestAdminPass!2026",
-    },
-    stdio: "ignore",
+  const { proc, baseUrl, port } = await spawnTestServer({
+    ...process.env,
+    SMARTHOME_DATA_DIR: dataDir,
+    SMARTHOME_ADMIN_PASSWORD: "RoleTestAdminPass!2026",
   });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const r = await fetch(`${baseUrl}/api/health`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {
-      // retry
-    }
-  }
-  assert.equal(ready, true, "Test server did not start in time");
 
   return {
     baseUrl,

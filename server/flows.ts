@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 export type FlowNodeCategory = "input" | "logic" | "time" | "output";
 
 export type FlowNodeType =
@@ -777,6 +778,23 @@ export function validateFlowGraph(
         issues.push({ level: "warning", nodeId: n.id, message: `Bereich bei „${n.label}“ ist ungültig (Min ≤ Max).` });
       }
     }
+    if (n.type === "in_schedule") {
+      const cfg = n.config;
+      if (cfg.mode === "solar") {
+        const offset = Number(cfg.offset_min ?? 0);
+        if (!Number.isInteger(offset) || Math.abs(offset) > 1440) {
+          issues.push({ level: "error", nodeId: n.id, message: "Sonnenversatz muss zwischen −1440 und 1440 Minuten liegen." });
+        }
+      } else if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(cfg.time_hhmm ?? "07:00"))) {
+        issues.push({ level: "error", nodeId: n.id, message: "Zeitplan benötigt eine gültige Uhrzeit (HH:MM)." });
+      }
+    }
+    if (["time_ton", "time_tof", "time_tp", "time_timer", "time_delay", "time_countdown"].includes(n.type)) {
+      const duration = n.config.pt_ms ?? n.config.delay_ms ?? n.config.seconds ?? 0;
+      if (!Number.isFinite(Number(duration)) || Number(duration) < 0) {
+        issues.push({ level: "error", nodeId: n.id, message: "Zeitdauer muss eine nichtnegative Zahl sein." });
+      }
+    }
     if (n.type === "time_clock") {
       const re = /^([01]\d|2[0-3]):[0-5]\d$/;
       if (!re.test(String(n.config.after_hhmm || "")) || !re.test(String(n.config.before_hhmm || ""))) {
@@ -806,6 +824,8 @@ export interface FlowExecutionContext {
   };
   dryRun?: boolean;
   now?: Date;
+  signal?: AbortSignal;
+  clock?: { hour: number; minute: number; weekday: number };
   lastRunByNode?: Map<string, number>;
   variables?: Map<string, unknown>;
   counters?: Map<string, number>;
@@ -869,7 +889,7 @@ function cmpVal(actual: unknown, op: string, target: unknown): boolean {
   }
 }
 
-function inTimeWindow(now: Date, afterHhmm: string, beforeHhmm: string): boolean {
+function inTimeWindow(clock: FlowClock, afterHhmm: string, beforeHhmm: string): boolean {
   const parseMin = (s: string) => {
     const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || "").trim());
     if (!m) return null;
@@ -877,18 +897,29 @@ function inTimeWindow(now: Date, afterHhmm: string, beforeHhmm: string): boolean
   };
   const a = parseMin(afterHhmm);
   const b = parseMin(beforeHhmm);
-  if (a === null || b === null) return true;
-  const cur = now.getHours() * 60 + now.getMinutes();
+  if (a === null || b === null) return false;
+  const cur = clock.hour * 60 + clock.minute;
   if (a <= b) return cur >= a && cur <= b;
   return cur >= a || cur <= b;
 }
 
-function matchHhmmWithOffset(now: Date, hhmm: string, offsetMin = 0): boolean {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
-  if (!m) return false;
-  const target = (Number(m[1]) * 60 + Number(m[2]) + offsetMin + 1440) % 1440;
-  const cur = now.getHours() * 60 + now.getMinutes();
-  return Math.abs(cur - target) <= 1;
+type FlowClock = NonNullable<FlowExecutionContext["clock"]>;
+
+export function matchesFlowSchedule(
+  cfg: FlowNode["config"],
+  clock: FlowClock,
+  solar?: FlowExecutionContext["solarInfo"],
+): boolean {
+  if (Array.isArray(cfg.weekdays) && !cfg.weekdays.map(Number).includes(clock.weekday)) return false;
+  const isSolar = cfg.mode === "solar";
+  const hhmm = isSolar
+    ? (cfg.solar_event === "sunrise" ? solar?.sunrise_hhmm : solar?.sunset_hhmm)
+    : String(cfg.time_hhmm ?? "07:00");
+  if (!hhmm || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hhmm)) return false;
+  const [h, m] = hhmm.split(":").map(Number);
+  const offset = isSolar ? Number(cfg.offset_min ?? 0) : 0;
+  const target = ((h * 60 + m + offset) % 1440 + 1440) % 1440;
+  return clock.hour * 60 + clock.minute === target;
 }
 
 function topoSort(nodes: FlowNode[], edges: FlowEdge[]): FlowNode[] {
@@ -918,6 +949,7 @@ function topoSort(nodes: FlowNode[], edges: FlowEdge[]): FlowNode[] {
       if (indeg.get(v) === 0) q.push(v);
     }
   }
+  if (order.length !== nodes.length) throw new Error("Zyklus oder doppelte Block-ID im Flow.");
   return order;
 }
 
@@ -943,6 +975,7 @@ export async function executeFlowGraph(
   const trace: FlowNodeTrace[] = [];
   const pendingTimers: Array<{ node_id: string; fire_at_ms: number }> = [];
   const now = ctx.now || new Date();
+  const clock = ctx.clock ?? { hour: now.getHours(), minute: now.getMinutes(), weekday: now.getDay() };
   const flowStartMs = Date.now();
   const variables = ctx.variables || new Map<string, unknown>();
   const counters = ctx.counters || new Map<string, number>();
@@ -971,6 +1004,7 @@ export async function executeFlowGraph(
   };
 
   for (const node of ordered) {
+    ctx.signal?.throwIfAborted();
     const t0 = Date.now();
     const inEdges = incomingEdges.get(node.id) || [];
     const inStates = inEdges.map(isEdgeActive);
@@ -1191,16 +1225,7 @@ export async function executeFlowGraph(
           break;
         }
         case "in_schedule": {
-          const days = Array.isArray(cfg.weekdays) ? cfg.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
-          const dayOk = days.includes(now.getDay());
-          let timeOk = false;
-          if (cfg.mode === "solar") {
-            const target = cfg.solar_event === "sunrise" ? ctx.solarInfo?.sunrise_hhmm : ctx.solarInfo?.sunset_hhmm;
-            timeOk = target ? matchHhmmWithOffset(now, target, Number(cfg.offset_min || 0)) : false;
-          } else {
-            timeOk = matchHhmmWithOffset(now, String(cfg.time_hhmm || "07:00"), 0);
-          }
-          active = ctx.triggerType === "schedule" ? dayOk && timeOk : false;
+          active = ctx.triggerType === "schedule" && matchesFlowSchedule(cfg, clock, ctx.solarInfo);
           value = active;
           message = active ? "Zeitplan getroffen" : `Wartet (${cfg.mode === "solar" ? String(cfg.solar_event || "sunset") : String(cfg.time_hhmm || "07:00")})`;
           break;
@@ -1660,13 +1685,13 @@ export async function executeFlowGraph(
             message = "Übersprungen (Eingang inaktiv)";
           } else {
             const winMs = Math.max(0, Math.min(600_000, Number(cfg.window_ms ?? 1000)));
-            const prev = debounceByNode.get(node.id) || 0;
+            const prev = debounceByNode.get(stateKey(node.id)) || 0;
             const elapsed = now.getTime() - prev;
             if (prev > 0 && elapsed < winMs) {
               active = false;
               message = `Gebündelt (${Math.ceil(winMs - elapsed)} ms übrig)`;
             } else {
-              debounceByNode.set(node.id, now.getTime());
+              debounceByNode.set(stateKey(node.id), now.getTime());
               active = true;
               value = upstream.value;
               message = "Entprellt & durchgelassen";
@@ -1729,7 +1754,7 @@ export async function executeFlowGraph(
             } else {
               if (!ctx.dryRun && ms > 0) {
                 if (ctx.sleep) await ctx.sleep(ms);
-                else await new Promise((r) => setTimeout(r, Math.min(ms, 5000)));
+                else await delay(ms, undefined, { signal: ctx.signal });
               }
               active = true;
               value = ms;
@@ -1821,13 +1846,13 @@ export async function executeFlowGraph(
             message = "Übersprungen (Eingang inaktiv)";
           } else {
             const sec = Math.max(0, Number(cfg.interval_s || 0));
-            const prev = ctx.lastRunByNode?.get(node.id) || 0;
+            const prev = ctx.lastRunByNode?.get(stateKey(node.id)) || 0;
             const elapsed = now.getTime() - prev;
             if (prev > 0 && elapsed < sec * 1000) {
               active = false;
               message = `Intervall aktiv (${Math.ceil((sec * 1000 - elapsed) / 1000)} s verbleibend)`;
             } else {
-              ctx.lastRunByNode?.set(node.id, now.getTime());
+              ctx.lastRunByNode?.set(stateKey(node.id), now.getTime());
               active = true;
               message = "Intervall freigegeben";
             }
@@ -1840,7 +1865,7 @@ export async function executeFlowGraph(
             active = false;
             message = "Übersprungen (Eingang inaktiv)";
           } else {
-            active = inTimeWindow(now, String(cfg.after_hhmm || "00:00"), String(cfg.before_hhmm || "23:59"));
+            active = inTimeWindow(clock, String(cfg.after_hhmm || "00:00"), String(cfg.before_hhmm || "23:59"));
             message = active ? "Im Zeitfenster" : "Außerhalb des Zeitfensters";
           }
           break;
@@ -1852,7 +1877,7 @@ export async function executeFlowGraph(
             message = "Übersprungen (Eingang inaktiv)";
           } else {
             const days = Array.isArray(cfg.weekdays) ? cfg.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
-            active = days.includes(now.getDay());
+            active = days.includes(clock.weekday);
             message = active ? "Wochentag passend" : "Nicht heute";
           }
           break;
@@ -1972,7 +1997,8 @@ export async function executeFlowGraph(
             break;
           }
           const did = Number(cfg.device_id);
-          const pin = Number(cfg.pin);
+          const pin = cfg.pin == null || cfg.pin === "" ? NaN : Number(cfg.pin);
+          if (!Number.isInteger(pin) || pin < 0) throw new Error("Bitte einen Ausgangspin auswählen.");
           const val = node.type === "out_pin_reset" ? 0 : cfg.value !== undefined ? Number(cfg.value) : 1;
           if (ctx.dryRun) {
             executedOutputs += 1;
@@ -2114,7 +2140,7 @@ export async function executeFlowGraph(
           executedOutputs += 1;
           active = true;
           value = stored;
-          message = `$${key} gespeichert (${String(stored ?? "")})`;
+          message = `${ctx.dryRun ? "[Simulation] " : ""}$${key} gespeichert (${String(stored ?? "")})`;
           break;
         }
         case "out_multi_action": {
@@ -2139,6 +2165,7 @@ export async function executeFlowGraph(
           let subOk = 0;
           let subFail = 0;
           for (const raw of actions) {
+            ctx.signal?.throwIfAborted();
             const act = (raw || {}) as Record<string, unknown>;
             const kind = String(act.type || "bundle_on");
             if (kind === "bundle_on" && Number(act.bundle_id) > 0) {
@@ -2167,6 +2194,7 @@ export async function executeFlowGraph(
         }
       }
     } catch (err) {
+      ctx.signal?.throwIfAborted();
       ok = false;
       active = false;
       error = err instanceof Error ? err.message : String(err);

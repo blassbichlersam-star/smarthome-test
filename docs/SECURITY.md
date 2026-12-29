@@ -28,7 +28,7 @@ Statt unbesehen `main` mit Root-Rechten auszuführen, kann die Installation auf 
 
 ```bash
 # 1. Skript zuerst herunterladen und prüfen
-curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome/<TAG_OR_COMMIT>/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome-test/<TAG_OR_COMMIT>/install.sh -o install.sh
 less install.sh
 
 # 2. Gepinnt installieren (Git-Tag oder Commit-SHA)

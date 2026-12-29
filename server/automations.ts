@@ -227,6 +227,7 @@ export function formatUtcMinutesLocal(utcMin: number, referenceDate = new Date()
 }
 
 export interface AutomationDeps {
+  onScheduleMinute?: (now: Date, clock: ReturnType<typeof getClockPartsInTimeZone>, dayPrefix: string) => void;
   store: Store;
   executeBundle: (bundleId: number, value: Record<string, unknown>) => Promise<{ ok: boolean; message: string }>;
   publishMqtt: (topic: string, payload: unknown) => Promise<{ ok: boolean; error?: string }>;
@@ -1409,8 +1410,8 @@ export class AutomationEngine {
 
     this.runningAutomationIds.add(id);
     const startIso = new Date().toISOString();
-    this.deps.store.db.updateAutomation(id, { last_triggered_at: startIso });
     try {
+      this.deps.store.db.updateAutomation(id, { last_triggered_at: startIso });
       const res = await this.runActions(auto.actions, {
         executionMode: auto.execution_mode,
         stopOnError: auto.stop_on_error,
@@ -1515,6 +1516,11 @@ export class AutomationEngine {
     const minuteKey = `${dayPrefix}-${clock.hhmm}:${epochMinute}`;
     if (minuteKey === this.lastScheduleMinuteKey) return;
     this.lastScheduleMinuteKey = minuteKey;
+    try {
+      this.deps.onScheduleMinute?.(now, clock, dayPrefix);
+    } catch (err) {
+      console.error("[Automation] Fehler bei Flow-Zeitplänen:", err);
+    }
 
     // Prune slot deduplication entries from previous calendar days
     if (this.firedScheduleSlots.size > 500) {

@@ -36,6 +36,7 @@ import {
   AutomationAction,
   AutomationCondition,
   AutomationEngine,
+  getClockPartsInTimeZone,
   isValidIanaTimeZone,
   TriggerType,
   validateActions,
@@ -67,6 +68,7 @@ import { DeviceCommsManager, DomainEvent } from "./comms.js";
 import {
   autoLayoutFlowGraph,
   executeFlowGraph,
+  matchesFlowSchedule,
   FLOW_NODE_CATALOG,
   FLOW_TEMPLATES,
   type FlowEdge,
@@ -143,6 +145,7 @@ import {
   User,
   verifyPassword,
 } from "./store.js";
+import { FlowRuntime } from "./flow-runtime.js";
 import { DeviceStatusTracker, loadPersistentFlowMaps } from "./flow-state.js";
 
 const rawEnvPort = process.env.SMARTHOME_PORT || process.env.PORT;
@@ -150,10 +153,10 @@ const resolvedPortStr =
   !process.env.SMARTHOME_PORT && process.env.NGINX_PORT && rawEnvPort === process.env.NGINX_PORT
     ? process.env.DEFAULT_APP_PORT || "3000"
     : rawEnvPort;
-const PORT = Number(resolvedPortStr || process.env.DEFAULT_APP_PORT || 3000);
-const HOST = (process.env.SMARTHOME_HOST || process.env.HOST || "").trim() || "0.0.0.0";
+let PORT = Number(resolvedPortStr || process.env.DEFAULT_APP_PORT || 3000);
 const INSTANCE_MODE = getInstanceMode();
 const IS_TEST_INSTANCE = INSTANCE_MODE === "test";
+const HOST = (process.env.SMARTHOME_HOST || process.env.HOST || "").trim() || (IS_TEST_INSTANCE ? "127.0.0.1" : "0.0.0.0");
 const TEST_API_KEY = process.env.SMARTHOME_TEST_API_KEY || (IS_TEST_INSTANCE ? "smarthome-local-test-key" : "");
 
 const boards = loadBoards();
@@ -1198,6 +1201,7 @@ const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
 
 automations = new AutomationEngine({
   store,
+  onScheduleMinute: evaluateScheduledFlows,
   executeBundle: async (bundleId, value) => {
     const b = store.bundles.get(bundleId);
     if (!b) return { ok: false, message: "Bundle nicht gefunden." };
@@ -5299,7 +5303,10 @@ app.get("/install.sh", (_req: Request, res: Response) => {
     return;
   }
   const bundleUrl = process.env.SMARTHOME_PUBLIC_BUNDLE_URL || "";
-  const content = fs.readFileSync(installerPath, "utf8").replace("__SMARTHOME_DEFAULT_BUNDLE_URL__", bundleUrl);
+  const content = fs.readFileSync(installerPath, "utf8").replace(
+    "__SMARTHOME_DEFAULT_BUNDLE_URL__",
+    () => bundleUrl.replaceAll("'", "'\\''"),
+  );
   res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
   res.send(content);
 });
@@ -6083,7 +6090,13 @@ app.put("/api/admin/modules", (req: Request, res: Response) => {
 // --- Local Network Info (No domain/cloud required) ---
 function getLocalIpv4Addresses(): Array<{ interface: string; address: string }> {
   const out: Array<{ interface: string; address: string }> = [];
-  const ifaces = os.networkInterfaces();
+  let ifaces: ReturnType<typeof os.networkInterfaces>;
+  try {
+    ifaces = os.networkInterfaces();
+  } catch {
+    // Network interface enumeration can be unavailable in containers.
+    return out;
+  }
   for (const [name, list] of Object.entries(ifaces)) {
     if (!list) continue;
     for (const info of list) {
@@ -6095,16 +6108,22 @@ function getLocalIpv4Addresses(): Array<{ interface: string; address: string }> 
   return out;
 }
 
+function localNetworkInfo() {
+  const addrs = getLocalIpv4Addresses();
+  const port = PORT;
+  const hosts = HOST === "0.0.0.0" || HOST === "::"
+    ? (addrs.length ? addrs.map((a) => a.address) : ["localhost"])
+    : [HOST.includes(":") ? `[${HOST}]` : HOST];
+  return { port, addresses: addrs, suggested_urls: hosts.map(host => `http://${host}:${port}`) };
+}
+
 app.get("/api/network/local-info", (req: Request, res: Response) => {
   if (!requireAuth(req, res)) return;
-  const addrs = getLocalIpv4Addresses();
   res.json({
     hostname: os.hostname(),
-    port: PORT,
+    ...localNetworkInfo(),
     local_only: true,
     cloud_required: false,
-    addresses: addrs,
-    suggested_urls: addrs.map((a) => `http://${a.address}:${PORT}`),
     ws_ui_clients: wssUi.clients.size,
     ws_device_clients: wssDev.clients.size,
     mqtt_connected: comms.mqtt.connected,
@@ -6114,19 +6133,25 @@ app.get("/api/network/local-info", (req: Request, res: Response) => {
 // --- Optional Weather Config & Cached Fetch (Open-Meteo allowlist) ---
 let weatherCache: { key: string; fetchedAt: number; data: Record<string, unknown> } | null = null;
 
+function coordinate(raw: unknown, limit: number): number | null {
+  if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && Math.abs(n) <= limit ? n : null;
+}
+
 function readWeatherConfig() {
   const enabled = store.settings.get("weather_enabled") === "1";
   const label = store.settings.get("weather_label") || "";
-  const lat = Number(store.settings.get("weather_lat") || "");
-  const lon = Number(store.settings.get("weather_lon") || "");
+  const lat = coordinate(store.settings.get("weather_lat"), 90);
+  const lon = coordinate(store.settings.get("weather_lon"), 180);
   const greeting = store.settings.get("dashboard_greeting") || "";
   const statusNote = store.settings.get("dashboard_status_note") || "";
   return {
     enabled,
     label,
-    lat: Number.isFinite(lat) ? lat : null,
-    lon: Number.isFinite(lon) ? lon : null,
-    configured: enabled && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180,
+    lat,
+    lon,
+    configured: enabled && lat !== null && lon !== null,
     greeting,
     status_note: statusNote,
   };
@@ -6147,10 +6172,7 @@ async function fetchWeatherIfConfigured(): Promise<Record<string, unknown>> {
     url.searchParams.set("longitude", String(cfg.lon));
     url.searchParams.set("current", "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m");
     url.searchParams.set("timezone", "auto");
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 3500);
-    const resp = await fetch(url.toString(), { signal: ctrl.signal });
-    clearTimeout(timer);
+    const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(3500) });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const json = (await resp.json()) as {
       current?: {
@@ -6191,28 +6213,19 @@ app.get("/api/admin/weather", (req: Request, res: Response) => {
 app.put("/api/admin/weather", (req: Request, res: Response) => {
   const admin = requireAdmin(req, res);
   if (!admin) return;
-  const enabled = Boolean(req.body?.enabled);
+  const enabled = req.body?.enabled === true;
   const label = String(req.body?.label ?? "").trim().slice(0, 60);
   const greeting = String(req.body?.greeting ?? "").trim().slice(0, 120);
   const statusNote = String(req.body?.status_note ?? "").trim().slice(0, 160);
-  const latRaw = req.body?.lat;
-  const lonRaw = req.body?.lon;
-  if (enabled) {
-    const lat = Number(latRaw);
-    const lon = Number(lonRaw);
-    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
-      res.status(400).json({ detail: "Gültiger Breitengrad (-90..90) und Längengrad (-180..180) erforderlich." });
-      return;
-    }
+  const lat = coordinate(req.body?.lat, 90);
+  const lon = coordinate(req.body?.lon, 180);
+  if (enabled && (lat === null || lon === null)) {
+    res.status(400).json({ detail: "Gültiger Breitengrad (-90..90) und Längengrad (-180..180) erforderlich." });
+    return;
+  }
+  if (lat !== null && lon !== null) {
     store.settings.set("weather_lat", String(lat));
     store.settings.set("weather_lon", String(lon));
-  } else if (latRaw !== undefined && lonRaw !== undefined && latRaw !== "" && lonRaw !== "") {
-    const lat = Number(latRaw);
-    const lon = Number(lonRaw);
-    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
-      store.settings.set("weather_lat", String(lat));
-      store.settings.set("weather_lon", String(lon));
-    }
   }
   store.settings.set("weather_enabled", enabled ? "1" : "0");
   store.settings.set("weather_label", label);
@@ -6226,10 +6239,12 @@ app.put("/api/admin/weather", (req: Request, res: Response) => {
 
 // --- Pin Change Tracking, Edge Detection & Anti-Loop Flow Evaluation ---
 const lastKnownPinValues = new Map<string, string>();
-const activeFlowIds = new Set<number>();
+const flowRuntime = new FlowRuntime((id, error) => {
+  const row = store.db.getFlowGraph(id);
+  if (row && row.last_error !== error) store.db.updateFlowGraph(id, { last_error: error });
+});
 const flowNodeLastRun = new Map<string, number>();
 const flowDebounceByNode = new Map<string, number>();
-const flowScheduledTimers = new Map<string, NodeJS.Timeout>();
 
 function normalizeDeviceKey(val: unknown): string {
   return String(val || "").trim().toLowerCase().replace(/[^a-z0-9:._/-]/g, "");
@@ -6471,7 +6486,10 @@ app.get("/api/devices/:did/eligible-pins", (req: Request, res: Response) => {
     device_id: dev.id,
     device_name: dev.name,
     board_id: dev.board_id,
-    pins: getEligiblePinsForDevice(dev),
+    pins: getEligiblePinsForDevice(dev).map(p => ({
+      ...p,
+      output: dev.pins.some(a => a.gpio === p.pin && (a.function === "digital_out" || a.function === "pwm_out")),
+    })),
   });
 });
 
@@ -6683,7 +6701,13 @@ function buildFlowExecutionContext(
   dryRun = false,
   flowId?: number,
 ) {
-  const sunTimes = automations.getSolarInfo?.() || null;
+  const now = new Date();
+  const sunTimes = automations.getSolarInfo(now);
+  // A simulation can read and modify its own copies throughout the graph.
+  // Never write a preview through to SQLite or consume a real cooldown.
+  function state<V>(map: Map<string, V>): Map<string, V> {
+    return dryRun ? new Map(map) : map;
+  }
   return {
     triggerType,
     event: ev
@@ -6701,18 +6725,20 @@ function buildFlowExecutionContext(
         }
       : undefined,
     dryRun,
-    lastRunByNode: flowNodeLastRun,
-    variables: persistentFlow.variables,
-    counters: persistentFlow.counters,
-    stopwatches: persistentFlow.stopwatches,
-    countdowns: persistentFlow.countdowns,
-    debounceByNode: flowDebounceByNode,
-    edgeStateByNode: dryRun ? new Map(persistentFlow.edgeStates) : persistentFlow.edgeStates,
-    iecBistables: dryRun ? new Map(persistentFlow.iecBistables) : persistentFlow.iecBistables,
-    iecCounters: dryRun ? new Map(persistentFlow.iecCounters) : persistentFlow.iecCounters,
-    iecTimers: dryRun ? new Map(persistentFlow.iecTimers) : persistentFlow.iecTimers,
+    now,
+    clock: getClockPartsInTimeZone(now, sunTimes.timezone),
+    lastRunByNode: state(flowNodeLastRun),
+    variables: state(persistentFlow.variables),
+    counters: state(persistentFlow.counters),
+    stopwatches: state(persistentFlow.stopwatches),
+    countdowns: state(persistentFlow.countdowns),
+    debounceByNode: state(flowDebounceByNode),
+    edgeStateByNode: state(persistentFlow.edgeStates),
+    iecBistables: state(persistentFlow.iecBistables),
+    iecCounters: state(persistentFlow.iecCounters),
+    iecTimers: state(persistentFlow.iecTimers),
     ...(flowId ? { stateKeyPrefix: `${flowId}:` } : {}),
-    ...(sunTimes ? { solarInfo: { sunrise_hhmm: sunTimes.sunrise_hhmm, sunset_hhmm: sunTimes.sunset_hhmm } } : {}),
+    solarInfo: sunTimes,
     readBundleValue: (bundleId: number) => {
       const b = store.bundles.get(bundleId);
       return b ? (b.state as unknown as Record<string, unknown>) : null;
@@ -6737,14 +6763,9 @@ function buildFlowExecutionContext(
       return { ok: r.ok, message: r.message || (r.ok ? "OK" : "Fehler") };
     },
     setPin: async (deviceId: number, pin: number, value: number | boolean) => {
-      const dev = store.devices.get(deviceId);
-      if (!dev) return { ok: false, message: `Gerät #${deviceId} nicht gefunden.` };
-      recordPinStateChange(deviceId, pin, value);
-      const sock = deviceSockets.get(deviceId);
-      if (sock && sock.readyState === WebSocket.OPEN) {
-        sock.send(JSON.stringify({ t: "pin_set", pin, value: value === true ? 1 : value === false ? 0 : value }));
-      }
-      return { ok: true, message: `Pin ${pin} auf ${String(value)} gesetzt.` };
+      const result = await comms.setOutputPin(deviceId, pin, Number(value));
+      if (result.ok) recordPinStateChange(deviceId, pin, value);
+      return result;
     },
     activateScene: async (sceneId: number) => {
       const r = await automations.activateScene(sceneId);
@@ -6780,44 +6801,14 @@ function buildFlowExecutionContext(
   };
 }
 
-function schedulePendingFlowTimers(
-  flowId: number,
-  pendingTimers: Array<{ node_id: string; fire_at_ms: number }> | undefined,
-  triggerType: "manual" | "pin" | "sensor" | "device" | "mqtt" | "schedule" | "discovered",
-  ev?: DomainEvent & { reconnected?: boolean; protocol?: string },
-) {
-  if (!pendingTimers || !pendingTimers.length) return;
-  for (const pt of pendingTimers) {
-    const key = `${flowId}:${pt.node_id}`;
-    const existing = flowScheduledTimers.get(key);
-    if (existing) clearTimeout(existing);
-    const delayMs = Math.max(50, Math.min(86_400_000, pt.fire_at_ms - Date.now()));
-    const timer = setTimeout(async () => {
-      flowScheduledTimers.delete(key);
-      if (activeFlowIds.has(flowId)) return;
-      const row = store.db.getFlowGraph(flowId);
-      if (!row || !row.enabled) return;
-      let nodes: FlowNode[] = [];
-      let edges: FlowEdge[] = [];
-      try {
-        nodes = JSON.parse(row.nodes_json || "[]");
-        edges = JSON.parse(row.edges_json || "[]");
-      } catch {
-        return;
-      }
-      activeFlowIds.add(flowId);
-      try {
-        const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false, flowId));
-        store.db.updateFlowGraph(flowId, { last_error: res.ok ? null : `${res.failed_outputs} Ausgang/Ausgänge fehlgeschlagen` });
-        schedulePendingFlowTimers(flowId, res.pending_timers, triggerType, ev);
-      } catch (err) {
-        store.db.updateFlowGraph(flowId, { last_error: err instanceof Error ? err.message : String(err) });
-      } finally {
-        activeFlowIds.delete(flowId);
-      }
-    }, delayMs);
-    timer.unref?.();
-    flowScheduledTimers.set(key, timer);
+function evaluateScheduledFlows(now: Date, clock: ReturnType<typeof getClockPartsInTimeZone>, day: string) {
+  const solar = automations.getSolarInfo(now);
+  for (const row of store.db.listFlowGraphs("automation")) {
+    if (!row.enabled || !row.nodes_json.includes('"in_schedule"')) continue;
+    const graph = parseFlowRow(row);
+    if (!graph || !graph.nodes.some(n => n.type === "in_schedule" && matchesFlowSchedule(n.config, clock, solar))) continue;
+    if (!flowRuntime.claimMinute(row.id, day, clock.hhmm)) continue;
+    flowRuntime.trigger(graph, () => buildFlowExecutionContext("schedule", undefined, false, row.id));
   }
 }
 
@@ -6826,7 +6817,7 @@ async function evaluateFlowsForEvent(ev: DomainEvent & { reconnected?: boolean; 
     ev.type === "pin.change" ? "pin" : ev.type === "sensor.reading" ? "sensor" : "device";
   const rows = store.db.listFlowGraphs("automation").filter((r) => Boolean(r.enabled));
   for (const row of rows) {
-    if (activeFlowIds.has(row.id)) continue; // anti-loop protection
+    if (flowRuntime.isRunning(row.id)) continue; // anti-loop protection
     let nodes: FlowNode[] = [];
     let edges: FlowEdge[] = [];
     try {
@@ -6862,17 +6853,17 @@ async function evaluateFlowsForEvent(ev: DomainEvent & { reconnected?: boolean; 
     });
     if (!relevant) continue;
 
-    activeFlowIds.add(row.id);
-    try {
-      const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false, row.id));
-      store.db.updateFlowGraph(row.id, { last_error: res.ok ? null : `${res.failed_outputs} Ausgang/Ausgänge fehlgeschlagen` });
-      schedulePendingFlowTimers(row.id, res.pending_timers, triggerType, ev);
-    } catch (err) {
-      store.db.updateFlowGraph(row.id, { last_error: err instanceof Error ? err.message : String(err) });
-    } finally {
-      activeFlowIds.delete(row.id);
-    }
+    flowRuntime.trigger({ id: row.id, nodes, edges }, () => buildFlowExecutionContext(triggerType, ev, false, row.id));
   }
+}
+
+function validateStoredFlow(nodes: unknown, edges: unknown) {
+  return validateFlowGraph(nodes, edges, {
+    validDeviceIds: new Set(store.devices.keys()),
+    validBundleIds: new Set(store.bundles.keys()),
+    validSceneIds: new Set(store.db.listScenes().map(s => s.id)),
+    validAutomationIds: new Set(store.db.listAutomations().map(a => a.id)),
+  });
 }
 
 app.get("/api/flows/catalog", (req: Request, res: Response) => {
@@ -6895,12 +6886,7 @@ app.post("/api/flows/import", (req: Request, res: Response) => {
   }
   const kind = payload.kind === "scene" ? "scene" : "automation";
   const name = String(payload.name || "Importierter Flow").trim().slice(0, 80) || "Importierter Flow";
-  const validation = validateFlowGraph(payload.nodes ?? [], payload.edges ?? [], {
-    validDeviceIds: new Set(store.devices.keys()),
-    validBundleIds: new Set(store.bundles.keys()),
-    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
-    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
-  });
+  const validation = validateStoredFlow(payload.nodes ?? [], payload.edges ?? []);
   const created = store.db.createFlowGraph({
     kind,
     target_id: null,
@@ -6977,17 +6963,12 @@ app.post("/api/flows", (req: Request, res: Response) => {
   const name = String(req.body?.name || (kind === "scene" ? "Neuer Szenen-Flow" : "Neuer Automations-Flow")).trim().slice(0, 80);
   const nodesRaw = req.body?.nodes ?? [];
   const edgesRaw = req.body?.edges ?? [];
-  const validation = validateFlowGraph(nodesRaw, edgesRaw, {
-    validDeviceIds: new Set(store.devices.keys()),
-    validBundleIds: new Set(store.bundles.keys()),
-    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
-    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
-  });
+  const validation = validateStoredFlow(nodesRaw, edgesRaw);
   const created = store.db.createFlowGraph({
     kind,
     target_id: req.body?.target_id ? Number(req.body.target_id) : null,
     name,
-    enabled: req.body?.enabled !== false,
+    enabled: validation.ok && req.body?.enabled !== false,
     nodes_json: JSON.stringify(validation.nodes),
     edges_json: JSON.stringify(validation.edges),
     viewport_json: JSON.stringify(req.body?.viewport || { x: 0, y: 0, zoom: 1 }),
@@ -7008,21 +6989,23 @@ app.put("/api/flows/:id", (req: Request, res: Response) => {
   }
   const nodesRaw = req.body?.nodes !== undefined ? req.body.nodes : JSON.parse(cur.nodes_json || "[]");
   const edgesRaw = req.body?.edges !== undefined ? req.body.edges : JSON.parse(cur.edges_json || "[]");
-  const validation = validateFlowGraph(nodesRaw, edgesRaw, {
-    validDeviceIds: new Set(store.devices.keys()),
-    validBundleIds: new Set(store.bundles.keys()),
-    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
-    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
-  });
+  const validation = validateStoredFlow(nodesRaw, edgesRaw);
+  if (!Array.isArray(nodesRaw) || !Array.isArray(edgesRaw) || nodesRaw.length > 150 || edgesRaw.length > 300) {
+    res.status(422).json({ detail: validation.issues[0]?.message || "Ungültiger Flow." });
+    return;
+  }
   const updated = store.db.updateFlowGraph(id, {
     ...(req.body?.name !== undefined ? { name: String(req.body.name).trim().slice(0, 80) || cur.name } : {}),
-    ...(req.body?.enabled !== undefined ? { enabled: Boolean(req.body.enabled) } : {}),
+    enabled: validation.ok && (req.body?.enabled === undefined ? Boolean(cur.enabled) : req.body.enabled === true),
     ...(req.body?.target_id !== undefined ? { target_id: req.body.target_id ? Number(req.body.target_id) : null } : {}),
     nodes_json: JSON.stringify(validation.nodes),
     edges_json: JSON.stringify(validation.edges),
     ...(req.body?.viewport !== undefined ? { viewport_json: JSON.stringify(req.body.viewport || { x: 0, y: 0, zoom: 1 }) } : {}),
     last_error: validation.ok ? null : validation.issues.filter((i) => i.level === "error").map((i) => i.message).join("; "),
   });
+  if (updated && (!updated.enabled || updated.nodes_json !== cur.nodes_json || updated.edges_json !== cur.edges_json)) {
+    flowRuntime.cancel(id);
+  }
   res.json({ flow: parseFlowRow(updated), validation: { ok: validation.ok, issues: validation.issues } });
 });
 
@@ -7033,6 +7016,10 @@ app.delete("/api/flows/:id", (req: Request, res: Response) => {
   if (!store.db.deleteFlowGraph(id)) {
     res.status(404).json({ detail: "Flow nicht gefunden." });
     return;
+  }
+  flowRuntime.cancel(id);
+  for (const map of [flowNodeLastRun, flowDebounceByNode, persistentFlow.edgeStates, persistentFlow.iecBistables, persistentFlow.iecCounters, persistentFlow.iecTimers]) {
+    for (const key of map.keys()) if (key.startsWith(`${id}:`)) map.delete(key);
   }
   res.json({ ok: true });
 });
@@ -7047,12 +7034,7 @@ app.post("/api/flows/:id/validate", (req: Request, res: Response) => {
   }
   const nodesRaw = req.body?.nodes ?? JSON.parse(row.nodes_json || "[]");
   const edgesRaw = req.body?.edges ?? JSON.parse(row.edges_json || "[]");
-  const validation = validateFlowGraph(nodesRaw, edgesRaw, {
-    validDeviceIds: new Set(store.devices.keys()),
-    validBundleIds: new Set(store.bundles.keys()),
-    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
-    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
-  });
+  const validation = validateStoredFlow(nodesRaw, edgesRaw);
   res.json({ ok: validation.ok, issues: validation.issues });
 });
 
@@ -7064,22 +7046,33 @@ app.post("/api/flows/:id/run", async (req: Request, res: Response) => {
     res.status(404).json({ detail: "Flow nicht gefunden." });
     return;
   }
-  if (activeFlowIds.has(id)) {
+  const dryRun = req.body?.dry_run === true;
+  if (req.body?.dry_run !== undefined && typeof req.body.dry_run !== "boolean") {
+    res.status(400).json({ detail: "dry_run muss ein boolescher Wert sein." });
+    return;
+  }
+  if (!dryRun && flowRuntime.isRunning(id)) {
     res.status(409).json({ detail: "Flow läuft bereits." });
     return;
   }
-  const nodes = JSON.parse(row.nodes_json || "[]") as FlowNode[];
-  const edges = JSON.parse(row.edges_json || "[]") as FlowEdge[];
-  const dryRun = Boolean(req.body?.dry_run);
-  activeFlowIds.add(id);
+  const graph = parseFlowRow(row)!;
+  const validation = validateStoredFlow(graph.nodes, graph.edges);
+  if (!validation.ok) {
+    res.status(422).json({ detail: "Bitte zuerst die Flow-Fehler beheben.", issues: validation.issues });
+    return;
+  }
+  const context = () => buildFlowExecutionContext("manual", undefined, dryRun, id);
   try {
-    const result = await executeFlowGraph(nodes, edges, buildFlowExecutionContext("manual", undefined, dryRun, id));
-    if (!dryRun) {
-      schedulePendingFlowTimers(id, result.pending_timers, "manual");
-    }
+    const result = dryRun
+      ? await executeFlowGraph(graph.nodes, graph.edges, context())
+      : await flowRuntime.run(graph, context, Boolean(row.enabled));
     res.json({ ...result, dry_run: dryRun });
-  } finally {
-    activeFlowIds.delete(id);
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      res.status(409).json({ detail: "Flow wurde während der Ausführung geändert, pausiert oder gelöscht." });
+      return;
+    }
+    throw err;
   }
 });
 
@@ -7401,7 +7394,7 @@ app.get("/api/dashboard/summary", async (req: Request, res: Response) => {
 
   const weather = modules.weather_widgets ? await fetchWeatherIfConfigured() : { configured: false, disabled: true };
   const wCfg = readWeatherConfig();
-  const localAddrs = getLocalIpv4Addresses();
+
   const mem = process.memoryUsage();
 
   const recentNotifs = store.db.listNotificationLogs(10);
@@ -7488,7 +7481,7 @@ app.get("/api/dashboard/summary", async (req: Request, res: Response) => {
       os_mem_used_pct: os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100) : 0,
       db_mode: store.db.sqlitePath === ":memory:" ? "in-memory" : "sqlite-wal",
       local_only: true,
-      local_urls: localAddrs.map((a) => `http://${a.address}:${PORT}`),
+      local_urls: localNetworkInfo().suggested_urls,
       mqtt_connected: comms.mqtt.connected,
       ws_ui_clients: wssUi.clients.size,
       ws_device_clients: wssDev.clients.size,
@@ -8299,6 +8292,7 @@ server.on("upgrade", handleWsUpgrade);
 let httpsServerInstance: https.Server | null = null;
 
 function shutdownServices() {
+  flowRuntime.stop();
   for (const p of pendingDevicePairings.values()) {
     if (p.disconnect_timer) clearTimeout(p.disconnect_timer);
     try {
@@ -8360,30 +8354,20 @@ process.on("uncaughtException", (err) => {
   handleFatalProcessError("uncaughtException", err);
 });
 
-let listenHost = HOST;
-server.on("error", (err: NodeJS.ErrnoException) => {
-  if (
-    (err.code === "ENOTFOUND" || err.code === "EAI_AGAIN" || err.code === "EADDRNOTAVAIL") &&
-    listenHost !== "0.0.0.0"
-  ) {
-    console.warn(
-      `WARNUNG: Konnte nicht auf SMARTHOME_HOST='${listenHost}' binden (${err.code}). Weiche auf 0.0.0.0:${PORT} aus.`,
-    );
-    listenHost = "0.0.0.0";
-    server.listen(PORT, listenHost);
-    return;
-  }
-  throw err;
-});
+// A failed bind must never silently expose the service on more interfaces.
+server.on("error", (err) => handleFatalProcessError("HTTP", err));
 
 const pluginRegistry = new PluginRegistry();
 server.once("listening", () => {
+  const address = server.address();
+  if (address && typeof address === "object") PORT = address.port;
+  process.send?.({ port: PORT });
   void pluginRegistry.initAll();
-  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${listenHost}:${PORT}`);
+  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${HOST}:${PORT}`);
 });
 
 if (process.env.SMARTHOME_NO_LISTEN !== "1") {
-  server.listen(PORT, listenHost);
+  server.listen(PORT, HOST);
 
   // Optional native HTTPS listener for Web Bluetooth / Web Serial in LAN without external reverse proxy
   const httpsPort = Number(process.env.SMARTHOME_HTTPS_PORT || 0);
@@ -8400,8 +8384,8 @@ if (process.env.SMARTHOME_NO_LISTEN !== "1") {
       );
       httpsServerInstance = httpsServer;
       httpsServer.on("upgrade", handleWsUpgrade);
-      httpsServer.listen(httpsPort, listenHost, () => {
-        console.log(`Smarthome (${INSTANCE_MODE}) HTTPS running on https://${listenHost}:${httpsPort}`);
+      httpsServer.listen(httpsPort, HOST, () => {
+        console.log(`Smarthome (${INSTANCE_MODE}) HTTPS running on https://${HOST}:${httpsPort}`);
       });
     } catch (err) {
       console.warn(`WARNUNG: HTTPS-Server auf Port ${httpsPort} konnte nicht gestartet werden:`, err);

@@ -374,8 +374,9 @@ test("sw.js: notificationclick enforces same-origin URL and navigates existing w
 
 test("infrastructure files: Dockerfile, docker-compose.yml and install.sh reflect audit repairs", () => {
   const dockerfile = fs.readFileSync(path.resolve(process.cwd(), "Dockerfile"), "utf8");
-  assert.ok(dockerfile.includes("bun.lock*"));
-  assert.ok(dockerfile.includes("[ -f package-lock.json ]"));
+  assert.ok(dockerfile.includes("COPY package.json package-lock.json ./"));
+  assert.ok(dockerfile.includes("RUN npm ci --omit=dev"));
+  assert.doesNotMatch(dockerfile, /--no-package-lock|uname -m/);
   assert.ok(dockerfile.includes("chmod -R a+rX,go-w /app"));
 
   const compose = fs.readFileSync(path.resolve(process.cwd(), "docker-compose.yml"), "utf8");

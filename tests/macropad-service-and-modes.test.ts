@@ -244,8 +244,9 @@ test("UI checks: Flow Delete key, server scene selector, Funktion hinzufügen & 
   const flowJsPath = path.join(process.cwd(), "public/flow-editor.js");
   execFileSync(process.execPath, ["--check", flowJsPath], { stdio: "pipe" });
   const flowJs = fs.readFileSync(flowJsPath, "utf8");
-  assert.ok(flowJs.includes('e.key !== "Delete"'), "Flow editor must support Delete key");
-  assert.ok(flowJs.includes("deleteSelectedNode()"), "Flow editor must reuse deleteSelectedNode()");
+  assert.match(flowJs, /e\.key === "Delete" \|\| e\.key === "Backspace"/);
+  assert.match(flowJs, /if \(deleteSelected\(\)\) e\.preventDefault\(\)/);
+  assert.match(flowJs, /t\.isContentEditable/);
 
   const mpAppJs = fs.readFileSync(path.join(process.cwd(), "macropad-app/public/app.js"), "utf8");
   assert.ok(mpAppJs.includes('"+ Funktion hinzufügen"'), "Macropad Studio must show + Funktion hinzufügen button");

@@ -13,15 +13,19 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js ${{ matrix.node }}
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           cache: "npm"
 
       - name: Install dependencies
@@ -32,11 +36,9 @@ jobs:
 
       - name: Frontend script syntax check
         run: |
-          node --check public/app.js
-          node --check public/sw.js
-          node --check macropad-app/public/app.js
-          node --check macropad-app/public/service.js
-          node --check macropad-app/public/studio-enhancements.js
+          for script in public/*.js public/vendor/*.mjs macropad-app/public/*.js test-suite/public/*.js; do
+            node --check "$script"
+          done
 
       - name: Installer script syntax check
         run: bash -n install.sh

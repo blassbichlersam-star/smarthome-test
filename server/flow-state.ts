@@ -148,11 +148,12 @@ export class PersistentMap<V> extends Map<string, V> {
     let serialized: string;
     try {
       serialized = JSON.stringify(value);
+      if (serialized === undefined) throw new TypeError("Kein JSON-Wert");
     } catch (err) {
       const msg = `[FlowState:${this.kind}] Wert für '${key}' nicht serialisierbar`;
       this.lastError = msg;
       this.onError?.(msg, err);
-      return this;
+      throw new Error(msg, { cause: err });
     }
     if (this.lastSerialized.get(key) === serialized && super.has(key)) {
       return this; // deduplicate identical writes

@@ -157,6 +157,7 @@ function formatUiError(rawMsg, status = 0, fallback = "") {
 }
 
 async function api(path, method = "GET", body) {
+  const version = sessionVersion;
   const headers = {};
   if (body) headers["Content-Type"] = "application/json";
   const upperMethod = String(method || "GET").toUpperCase();
@@ -178,11 +179,12 @@ async function api(path, method = "GET", body) {
     throw new Error(formatUiError(netErr?.message || "Failed to fetch", 0));
   }
   const d = await r.json().catch(() => ({}));
+  if (version !== sessionVersion) throw new Error("Sitzung wurde gewechselt.");
   if (r.status === 401 && path !== "/api/login") {
     csrfToken = "";
     setFallbackSessionToken("");
-    showLogin();
-    throw new Error("Sitzung abgelaufen. Bitte erneut anmelden.");
+    await showLogin();
+    throw Object.assign(new Error("Sitzung abgelaufen. Bitte erneut anmelden."), { status: 401 });
   }
   if (!r.ok) {
     const raw = typeof d.detail === "string" ? d.detail : d.detail?.message || "";
@@ -448,6 +450,9 @@ let me,
   boardApi = null,
   optionsOpen = false,
   retry = 1000,
+  reconnectTimer = null,
+  reconnecting = false,
+  sessionVersion = 0,
   deferredInstallPrompt = null;
 let adminTab = "users";
 let addDeviceMode = "usb";
@@ -510,11 +515,11 @@ function createPasswordInput(attrs = {}) {
 function syncOfflineBanner() {
   const bar = $("#offlineBanner");
   if (!bar) return;
-  if (navigator.onLine) {
+  if (navigator.onLine && !reconnecting) {
     bar.hidden = true;
     bar.textContent = "";
   } else {
-    bar.textContent = t("offline_banner");
+    bar.textContent = t(navigator.onLine ? "reconnecting_banner" : "offline_banner");
     bar.hidden = false;
   }
 }
@@ -539,6 +544,7 @@ function initStaticBrandAndTheme() {
     if (!window.SHI18n) return;
     window.SHI18n.setLang(window.SHI18n.getLang() === "de" ? "en" : "de");
     syncLangButton();
+    syncOfflineBanner();
     renderNav();
     renderTopbarContext();
     if (view.type === "dashboard") loadDashboardHubView();
@@ -548,7 +554,7 @@ function initStaticBrandAndTheme() {
     else if (view.type === "automations") extra?.loadAutomationsView();
     else if (view.type === "energy") extra?.loadEnergyView();
     else if (view.type === "admin") loadAdmin();
-    else if (view.type === "devices") loadDevices();
+    else if (view.type === "devices") loadDevicesView();
     else if (view.type === "group") draw();
   });
 
@@ -579,7 +585,10 @@ function initStaticBrandAndTheme() {
     });
   }
 
-  window.addEventListener("online", syncOfflineBanner);
+  window.addEventListener("online", () => {
+    syncOfflineBanner();
+    if (me && !ws) connect();
+  });
   window.addEventListener("offline", syncOfflineBanner);
   syncOfflineBanner();
   syncLangButton();
@@ -599,16 +608,33 @@ async function loadAuthConfig() {
   }
 }
 
-async function showLogin() {
+async function showLogin(config) {
+  const version = ++sessionVersion;
   $("#app").hidden = true;
+  me = null;
+  disconnect();
+  closeSettingsOverlay(true);
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  for (const item of pend.values()) clearTimeout(item.timer);
+  for (const item of ctlState.values()) {
+    clearTimeout(item.ackTimer);
+    clearTimeout(item.clearTimer);
+  }
+  pend.clear();
+  pendLastState.clear();
+  ctlState.clear();
+  store.clear();
+  favoriteKeys.clear();
+  pairingMetaCache = { devices: [], groups: [], users: [], loadedAt: 0 };
+  for (const selector of ["#view", "#nav", "#optionsDock", "#topbarUser", "#dlg"]) $(selector).replaceChildren();
   optionsOpen = false;
   stopPairingPoll();
   pendingPairings = [];
   renderPairingBanner(true);
-  ws?.close();
   sse?.close();
   sse = null;
-  const cfg = await loadAuthConfig();
+  const cfg = config ?? await loadAuthConfig();
+  if (version !== sessionVersion) return;
   if (cfg.setupRequired) {
     $("#login").hidden = true;
     $("#setup").hidden = false;
@@ -711,18 +737,18 @@ function goHomeDashboard() {
 async function boot() {
   const cfg = await loadAuthConfig();
   if (cfg.setupRequired) {
-    await showLogin();
+    await showLogin(cfg);
     return false;
   }
   try {
     me = await api("/api/me");
     if (me.csrf_token) csrfToken = me.csrf_token;
-  } catch {
-    setFallbackSessionToken("");
-    await showLogin();
+  } catch (err) {
+    if (err.status !== 401) await showLogin(cfg);
     return false;
   }
   await refreshFavorites();
+  if (!me) return false;
   $("#setup").hidden = true;
   $("#login").hidden = true;
   $("#app").hidden = false;
@@ -740,18 +766,52 @@ async function boot() {
   return true;
 }
 
+function disconnect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const old = ws;
+  ws = null;
+  old?.close();
+  retry = 1000;
+  reconnecting = false;
+  syncOfflineBanner();
+}
+
 function connect() {
-  ws?.close();
-  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/ui`);
-  ws.onopen = () => {
+  if (!me || ws || !navigator.onLine) return;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/ui`);
+  ws = socket;
+  socket.onopen = () => {
+    if (ws !== socket) return;
     retry = 1000;
+    reconnecting = false;
+    syncOfflineBanner();
     if (me?.role === "admin") loadPendingPairings();
   };
-  ws.onmessage = (e) => onMsg(JSON.parse(e.data));
-  ws.onclose = (e) => {
-    if (e.code === 4401) return showLogin();
-    setTimeout(connect, retry);
-    retry = Math.min(retry * 2, 10000);
+  socket.onmessage = async (e) => {
+    if (ws !== socket) return;
+    try {
+      await onMsg(JSON.parse(e.data), socket);
+    } catch (err) {
+      if (ws === socket) console.warn("Live-Aktualisierung fehlgeschlagen", err);
+    }
+  };
+  socket.onclose = (e) => {
+    if (ws !== socket || !me) return;
+    ws = null;
+    if (e.code === 4401) {
+      csrfToken = "";
+      setFallbackSessionToken("");
+      return showLogin();
+    }
+    reconnecting = true;
+    syncOfflineBanner();
+    if (navigator.onLine) {
+      reconnectTimer = setTimeout(connect, retry);
+      retry = Math.min(retry * 2, 10000);
+    }
   };
 }
 
@@ -1132,7 +1192,7 @@ function renderPairingBanner(force = false) {
   if (force || sig !== lastPairingRenderSig) {
     lastPairingRenderSig = sig;
     if (me && !$("#app").hidden) renderNav();
-    if (view.type === "messages") loadMessagesView();
+    if (me && view.type === "messages") loadMessagesView();
     if (settingsOverlayOpen && adminTab === "pairings") {
       const panelEl = $("#settingsOverlay #panel-pairings");
       if (panelEl) renderAdminPairings(panelEl);
@@ -1140,11 +1200,13 @@ function renderPairingBanner(force = false) {
   }
 }
 
-async function onMsg(m) {
+async function onMsg(m, socket) {
   if (m.type === "snapshot") {
     store.clear();
     m.bundles.forEach((b) => store.set(b.id, b));
-    me = await api("/api/me");
+    const currentUser = await api("/api/me");
+    if (ws !== socket) return;
+    me = currentUser;
     renderNav();
     renderOptionsDock();
     if (me.role === "admin" && Array.isArray(m.pending_pairings)) {
@@ -1556,7 +1618,7 @@ function renderOptionsDock() {
 }
 
 document.addEventListener("click", (e) => {
-  if (optionsOpen && !$("#optionsDock").contains(e.target)) {
+  if (optionsOpen && !e.composedPath().includes($("#optionsDock"))) {
     optionsOpen = false;
     renderOptionsDock();
   }
@@ -7039,11 +7101,15 @@ const loadFlowEditorView = act(async () => {
     setChildren($("#view"), h("p", { class: "empty" }, "Flow-Editor-Modul konnte nicht geladen werden."));
     return;
   }
+  const editorSession = sessionVersion;
   await window.SHFlowEditor.renderFlowEditorView({
     root: $("#view"),
     h,
     setChildren,
-    api,
+    api: (...args) => {
+      if (editorSession !== sessionVersion) throw new Error("Sitzung wurde beendet.");
+      return api(...args);
+    },
     svgIcon,
     toast,
     kindDefault: view.flowKind || "automation",
@@ -7127,5 +7193,4 @@ const extra = window.SHExtra
   : null;
 
 initStaticBrandAndTheme();
-loadAuthConfig();
 boot();

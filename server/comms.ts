@@ -57,7 +57,6 @@ export interface HealthCheckResult {
 interface PendingAckWaiter {
   command_id: string;
   device_id: number;
-  bundle_id: number;
   received: boolean;
   onStage?: (stage: CommandStage) => void;
   resolve: (res: { ok: boolean; stage: CommandStage; error?: string; code?: string }) => void;
@@ -711,6 +710,7 @@ export class DeviceCommsManager {
     }
     for (const waiter of this.pendingAcks.values()) {
       clearTimeout(waiter.timer);
+      waiter.resolve({ ok: false, stage: "failed", error: "Dienst beendet.", code: "SERVICE_STOPPED" });
     }
     this.pendingAcks.clear();
     for (const id of Array.from(this.heldBleConnections.keys())) {
@@ -739,7 +739,56 @@ export class DeviceCommsManager {
     }
   }
 
-  public handleDeviceAck(deviceId: number, msg: { cmd_id?: unknown; stage?: unknown; error?: unknown; code?: unknown }) {
+  private waitForAck(commandId: string, deviceId: number, timeoutMs: number, onStage?: PendingAckWaiter["onStage"]) {
+    return new Promise<Parameters<PendingAckWaiter["resolve"]>[0]>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingAcks.delete(commandId);
+        resolve({
+          ok: false, stage: "no_response", code: "ACK_TIMEOUT",
+          error: `Keine Rückmeldung vom Mikrocontroller innerhalb von ${timeoutMs} ms.`,
+        });
+      }, timeoutMs);
+      this.pendingAcks.set(commandId, {
+        command_id: commandId, device_id: deviceId, received: false, onStage, resolve, timer,
+      });
+    });
+  }
+
+  public async setOutputPin(deviceId: number, pin: number, value: number) {
+    const dev = this.store.devices.get(deviceId);
+    const assignment = dev?.pins.find(p => p.gpio === pin);
+    if (dev?.kind !== "microcontroller" || !assignment || !["digital_out", "pwm_out"].includes(assignment.function)) {
+      return { ok: false, message: `Pin ${pin} ist nicht als Ausgang konfiguriert.` };
+    }
+    const max = assignment.function === "pwm_out" ? 255 : 1;
+    if (!Number.isInteger(value) || value < 0 || value > max) {
+      return { ok: false, message: `Pin ${pin} benötigt einen ganzzahligen Wert von 0 bis ${max}.` };
+    }
+    const socket = this.deviceSockets.get(deviceId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return { ok: false, message: `Gerät #${deviceId} ist nicht per WebSocket verbunden.` };
+    }
+    const commandId = `pin_${crypto.randomBytes(8).toString("hex")}`;
+    const ack = this.waitForAck(commandId, deviceId, this.store.getHealthSettings().command_timeout_ms);
+    const fail = (err: Error) => {
+      const waiter = this.pendingAcks.get(commandId);
+      if (!waiter) return;
+      clearTimeout(waiter.timer);
+      this.pendingAcks.delete(commandId);
+      waiter.resolve({ ok: false, stage: "failed", error: err.message, code: "WS_SEND_ERROR" });
+    };
+    try {
+      socket.send(JSON.stringify({ t: "set", cmd_id: commandId, bundle: [{ pin, v: value }] }), err => {
+        if (err) fail(err);
+      });
+    } catch (err) {
+      fail(err instanceof Error ? err : new Error("Senden fehlgeschlagen."));
+    }
+    const result = await ack;
+    return { ok: result.ok, message: result.ok ? `Pin ${pin} auf ${value} gesetzt.` : result.error || "Fehler" };
+  }
+
+  public handleDeviceAck(deviceId: number, msg: { cmd_id?: unknown; stage?: unknown; ok?: unknown; error?: unknown; code?: unknown }) {
     const cmdId = String(msg.cmd_id || "").trim();
     if (!cmdId) return;
     this.recordDeviceHeartbeat(deviceId);
@@ -748,7 +797,7 @@ export class DeviceCommsManager {
     if (!waiter || waiter.device_id !== deviceId) return;
 
     const rawStage = String(msg.stage || "executed");
-    if (rawStage === "received") {
+    if (rawStage === "received" && msg.ok !== false) {
       waiter.received = true;
       waiter.onStage?.("received");
       return;
@@ -757,7 +806,7 @@ export class DeviceCommsManager {
     clearTimeout(waiter.timer);
     this.pendingAcks.delete(cmdId);
 
-    if (rawStage === "failed" || rawStage === "error") {
+    if (msg.ok === false || rawStage === "failed" || rawStage === "error") {
       waiter.resolve({
         ok: false,
         stage: "failed",
@@ -1914,38 +1963,12 @@ export class DeviceCommsManager {
           break;
         }
 
-        const waitPromise = new Promise<{ ok: boolean; stage: CommandStage; error?: string; code?: string }>(
-          (resolve) => {
-            const timer = setTimeout(() => {
-              this.pendingAcks.delete(commandId);
-              resolve({
-                ok: false,
-                stage: "no_response",
-                error: `Keine Rückmeldung vom Mikrocontroller innerhalb von ${cfg.command_timeout_ms} ms.`,
-                code: "ACK_TIMEOUT",
-              });
-            }, cfg.command_timeout_ms);
-
-            this.pendingAcks.set(commandId, {
-              command_id: commandId,
-              device_id: dev.id,
-              bundle_id: bundle.id,
-              received: false,
-              onStage: (st) => {
-                this.callbacks.emitCommandStatus({
-                  command_id: commandId,
-                  bundle_id: bundle.id,
-                  device_id: dev.id,
-                  stage: st,
-                  req_id: reqId,
-                  attempts,
-                });
-              },
-              resolve,
-              timer,
-            });
-          },
-        );
+        const waitPromise = this.waitForAck(commandId, dev.id, cfg.command_timeout_ms, (stage) => {
+          this.callbacks.emitCommandStatus({
+            command_id: commandId, bundle_id: bundle.id, device_id: dev.id,
+            stage, req_id: reqId, attempts,
+          });
+        });
 
         try {
           activeSock.send(

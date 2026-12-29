@@ -1,8 +1,40 @@
-# Smarthome
+# Smarthome-Test
 
 Smart-Home-Plattform mit rollenbasierter Rechteverwaltung, AES-256-GCM-Credential-Vault, SQLite-Datenhaltung, 13 Bündel-Gerätetypen, 11 Sensortreibern, Automationen (Schwellwerte, Zeitpläne, NOAA-Sonnenstand), globalen Szenen, MQTT + Home-Assistant-Discovery, OTA-Updates, Offline-PWA und Platinen-/Firmware-Generator (43 Boards).
 
-## Schnellstart (Linux-Server per `curl`)
+Diese Testversion basiert auf [smarthome · 0a94b2d](https://github.com/blassbichlersam-star/smarthome/commit/0a94b2dbae9968ce0160173799bd89b191ec8055). Die folgenden Schritte verwenden eine eigene Datenbank. Das Testsystem läuft lokal und braucht keine angeschlossene Hardware.
+
+## Lokal mit virtuellen Geräten testen
+
+Voraussetzung ist Node.js ab 22.13 mit npm. Die automatisierten Tests laufen unter Node.js 22 und 24.
+
+```bash
+git clone https://github.com/blassbichlersam-star/smarthome-test.git
+cd smarthome-test
+npm ci
+npm run build
+npm test
+npm run test-suite
+```
+
+1. Öffne [den Simulator](http://127.0.0.1:3100) und starte dort die Testinstanz.
+2. Öffne [Smarthome im Testmodus](http://127.0.0.1:3001). Der Simulator zeigt die lokalen Anmeldedaten an. Erstelle im Simulator ein virtuelles BLE-Gerät oder einen Mikrocontroller.
+3. Überprüfe den Gerätewechsel in Smarthome und speichere bei Bedarf ein Preset. Geräte-Token bleiben außerhalb der Preset-Dateien.
+4. Stoppe die Testinstanz im Simulator. Die Daten bleiben unter `data/test` und `test-suite/data` erhalten.
+
+Der Simulator nutzt bekannte Testzugangsdaten. Belasse beide Dienste auf der lokalen Loopback-Adresse. Wer nur den Testserver braucht, kann ihn unter Linux und macOS mit `npm run start:test-instance` starten.
+
+## Flows prüfen
+
+- **Testen** simuliert die Ausgänge in einer Kopie des aktuellen Zustands. Variablen, Zähler, Stoppuhren, Countdowns und Sperrzeiten bleiben unverändert.
+- **Pausieren** beendet automatische Auslösungen und wartende Flow-Timer. **Ausführen** löst auch bei pausierten Flows einen echten manuellen Lauf aus. Bereits gesendete Gerätebefehle lassen sich durch Pausieren nicht zurückholen.
+- Importierte, kopierte und fehlerhafte Flows starten pausiert. Prüfe die Konfiguration, bevor du sie aktivierst.
+- Zeitpläne verwenden die eingestellte Zeitzone. Eine wiederholte Uhrzeit bei der Zeitumstellung löst denselben Flow pro laufender Serverinstanz nur einmal am Tag aus. Verpasste Zeitpunkte werden nach einem Neustart nicht nachgeholt.
+- Für Pinbefehle muss der Pin im Platinen-Editor als digitaler Ausgang oder PWM-Ausgang konfiguriert sein. Die Firmware muss über WebSocket verbunden sein und die Ausführung bestätigen.
+
+## Installation als Linux-Dienst
+
+Der Installer verwendet standardmäßig dieses Test-Repository und dieselben Dienstnamen und Verzeichnisse wie das ursprüngliche Projekt. Nutze für einen parallelen Test den Simulator oder einen separaten Rechner. Hinweise zu festgelegten Versionen und Prüfsummen stehen in [SECURITY.md](docs/SECURITY.md).
 
 Direkt von einer laufenden Smarthome-Instanz installieren (Ubuntu, Debian, Raspberry Pi OS, Fedora/RHEL, Arch, Alpine):
 
@@ -13,7 +45,7 @@ curl -fsSL https://<DEINE-SERVER-URL>/install.sh | sudo bash
 Oder direkt aus dem Repository:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome-test/main/install.sh | sudo bash
 ```
 
 Das Skript richtet automatisch ein:

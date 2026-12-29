@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,33 +24,11 @@ import {
 } from "../server/modules.js";
 
 async function startServerWithDir(dataDir: string) {
-  const port = 37000 + Math.floor(Math.random() * 8000);
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      SMARTHOME_DATA_DIR: dataDir,
-      NODE_ENV: "test",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
+  return spawnTestServer({
+    ...process.env,
+    SMARTHOME_DATA_DIR: dataDir,
+    NODE_ENV: "test",
   });
-  let logs = "";
-  proc.stdout?.on("data", (d) => (logs += String(d)));
-  proc.stderr?.on("data", (d) => (logs += String(d)));
-  const baseUrl = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`${baseUrl}/api/auth/config`);
-      if (r.ok) return { proc, baseUrl, getLogs: () => logs };
-    } catch {
-      // wait
-    }
-    await new Promise((res) => setTimeout(res, 150));
-  }
-  proc.kill("SIGTERM");
-  throw new Error(`Server did not start on ${baseUrl}: ${logs}`);
 }
 
 class ApiClient {
@@ -252,6 +230,16 @@ test("http e2e: modules, dashboard, local-info, pin triggers, mcu bundles owners
     assert.ok(Array.isArray(localInfo.json.suggested_urls));
     assert.equal(localInfo.json.cloud_required, false);
     assert.equal(localInfo.json.local_only, true);
+    assert.deepEqual(localInfo.json.suggested_urls, [srv.baseUrl]);
+
+    const weather = await api.req("GET", "/api/admin/weather");
+    assert.equal(weather.json.lat, null);
+    assert.equal(weather.json.lon, null);
+    const missing = await api.req("PUT", "/api/admin/weather", { enabled: true, lat: " ", lon: null });
+    assert.equal(missing.status, 400);
+    const zero = await api.req("PUT", "/api/admin/weather", { enabled: false, lat: "0", lon: 0 });
+    assert.equal(zero.json.lat, 0);
+    assert.equal(zero.json.lon, 0);
 
     // 3. Create scene, disable advanced_scenes module, confirm scene is NOT deleted
     const devA = await api.req("POST", "/api/devices/microcontroller", {
@@ -369,6 +357,8 @@ test("http e2e: modules, dashboard, local-info, pin triggers, mcu bundles owners
     });
     assert.equal(badFlow.status, 201);
     assert.equal(badFlow.json.validation.ok, false);
+    assert.equal(badFlow.json.flow.enabled, false);
+    assert.equal((await api.req("POST", `/api/flows/${badFlow.json.flow.id}/run`, { dry_run: false })).status, 422);
     assert.ok(badFlow.json.validation.issues.some((i: any) => /Schleife|Zyklus/i.test(String(i.message))));
 
     const goodFlow = await api.req("POST", "/api/flows", {
@@ -387,6 +377,31 @@ test("http e2e: modules, dashboard, local-info, pin triggers, mcu bundles owners
     assert.equal(runRes.status, 200);
     assert.equal(runRes.json.dry_run, true);
     assert.equal(runRes.json.ok, true);
+
+    // A simulation must not consume the real cooldown, increment the live
+    // counter or persist a variable, even when it runs repeatedly.
+    const preview = await api.req("POST", "/api/flows", {
+      nodes: [
+        { id: "m", type: "in_manual" },
+        { id: "cd", type: "time_interval", config: { interval_s: 60 } },
+        { id: "read", type: "logic_read_var", config: { name: "preview", default_value: "clean" } },
+        { id: "c", type: "logic_counter", config: { key: "preview_hits" } },
+        { id: "save", type: "out_store_var", config: { name: "preview" } },
+      ],
+      edges: [{ from: "m", to: "cd" }, { from: "cd", to: "read" }, { from: "read", to: "c" }, { from: "c", to: "save" }],
+    });
+    const path = `/api/flows/${preview.json.flow.id}`;
+    assert.equal((await api.req("PUT", path, { nodes: "oops" })).status, 422);
+    assert.equal((await api.req("POST", path + "/run", { dry_run: "false" })).status, 400);
+    for (const dry_run of [true, true, false]) {
+      const result = await api.req("POST", path + "/run", { dry_run });
+      assert.equal(result.status, 200);
+      assert.equal(result.json.trace[2].value, "clean");
+      assert.equal(result.json.trace[3].value, 1);
+      assert.equal(result.json.executed_outputs, 1);
+    }
+    const blocked = await api.req("POST", path + "/run", { dry_run: false });
+    assert.equal(blocked.json.executed_outputs, 0);
 
     // Restart server and verify persistence
     srv.proc.kill("SIGTERM");
@@ -419,7 +434,7 @@ test("static frontend checks: macropad tab removed, energy hidden by default, ne
   assert.match(indexHtml, /\/modules-settings\.js/);
   assert.match(indexHtml, /\/flow-editor\.js/);
 
-  assert.match(swJs, /smarthome-shell-v11/);
+  assert.match(swJs, /smarthome-shell-v12/);
   assert.match(swJs, /\/dashboard-hub\.js/);
   assert.match(swJs, /\/modules-settings\.js/);
   assert.match(swJs, /\/flow-editor\.js/);

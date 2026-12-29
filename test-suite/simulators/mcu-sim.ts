@@ -144,6 +144,7 @@ export class McuSimulatorManager {
   async bindAndConnectSocket(bridge: TestBridgeClient, id: string, deviceId?: number, token?: string): Promise<VirtualMcuDevice> {
     const dev = this.devices.get(id);
     if (!dev) throw new Error("Virtueller Microcontroller nicht gefunden.");
+    const wsUrl = bridge.wsDeviceUrl();
     if (deviceId) dev.smarthome_device_id = deviceId;
     if (token) dev.device_token = token;
     if (!dev.smarthome_device_id || !dev.device_token) {
@@ -152,7 +153,6 @@ export class McuSimulatorManager {
 
     this.disconnectSocket(id);
 
-    const wsUrl = bridge.wsDeviceUrl();
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(wsUrl, {
         headers: { Authorization: `Bearer ${dev.device_token}` },
@@ -242,8 +242,10 @@ export class McuSimulatorManager {
       });
 
       ws.on("close", (code) => {
-        dev.ws_connected = false;
-        if (this.sockets.get(id) === ws) this.sockets.delete(id);
+        if (this.sockets.get(id) === ws) {
+          dev.ws_connected = false;
+          this.sockets.delete(id);
+        }
         this.log("ws", id, `WebSocket geschlossen (Code ${code}).`);
         if (!settled) {
           settled = true;
@@ -252,7 +254,7 @@ export class McuSimulatorManager {
       });
 
       ws.on("error", (err) => {
-        dev.ws_connected = false;
+        if (this.sockets.get(id) === ws) dev.ws_connected = false;
         this.log("error", id, `WebSocket Fehler: ${err.message}`);
         if (!settled) {
           settled = true;
@@ -309,6 +311,7 @@ export class McuSimulatorManager {
   async remove(bridge: TestBridgeClient | null, id: string) {
     this.disconnectSocket(id);
     this.devices.delete(id);
+    this.processedCmdIds.delete(id);
     if (bridge && bridge.verified) {
       await bridge.request(`/api/test-bridge/mcu/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => {});
     }
@@ -322,6 +325,7 @@ export class McuSimulatorManager {
   async importState(bridge: TestBridgeClient | null, items: VirtualMcuDevice[]) {
     for (const id of Array.from(this.sockets.keys())) this.disconnectSocket(id);
     this.devices.clear();
+    this.processedCmdIds.clear();
     for (const item of items) {
       const created = this.create(item);
       if (bridge && bridge.verified) {

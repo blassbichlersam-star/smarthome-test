@@ -280,12 +280,15 @@
     let historyIdx = -1;
     let saveTimer = null;
     let isDirty = false;
+    let saving = null;
+    let revision = 0;
+    let executing = false;
     let saveStatus = "Gespeichert";
     let validationIssues = [];
     let lastTrace = new Map();
     let lastTraceList = [];
 
-    const saveStatusEl = h("span", { class: "small muted fe-save-status" }, saveStatus);
+    const saveStatusEl = h("span", { class: "small muted fe-save-status", role: "status" }, saveStatus);
 
     function primarySelectedId() {
       return selectedIds.size > 0 ? Array.from(selectedIds)[selectedIds.size - 1] : null;
@@ -330,6 +333,8 @@
     }
 
     function resetHistory() {
+      clearTimeout(saveTimer);
+      revision++;
       const s = snapshot();
       history = s ? [s] : [];
       historyIdx = history.length - 1;
@@ -372,6 +377,7 @@
 
     function scheduleAutoSave() {
       if (!activeFlow) return;
+      revision++;
       isDirty = true;
       setSaveStatus("Ungespeichert …", "meta-amber");
       if (saveTimer) clearTimeout(saveTimer);
@@ -382,30 +388,45 @@
     }
 
     async function persistFlow(silent = true) {
-      if (!activeFlow) return false;
-      if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
+      const flow = activeFlow;
+      if (!flow) return false;
+      // Serialize PUTs so a slow autosave cannot overwrite a more recent edit.
+      while (saving) {
+        const ok = await saving;
+        if (!ok || flow !== activeFlow) return false;
+        if (!isDirty) return true;
       }
+      clearTimeout(saveTimer);
+      const version = revision;
+      saving = saveSnapshot(flow, version, silent);
+      try {
+        return await saving;
+      } finally {
+        saving = null;
+      }
+    }
+
+    async function saveSnapshot(flow, version, silent) {
       try {
         setSaveStatus("Speichert …", "muted");
-        const res = await api(`/api/flows/${activeFlow.id}`, "PUT", {
-          name: activeFlow.name,
-          enabled: activeFlow.enabled,
-          nodes: activeFlow.nodes,
-          edges: activeFlow.edges,
-          viewport,
+        const res = await api(`/api/flows/${flow.id}`, "PUT", {
+          name: flow.name, nodes: flow.nodes, edges: flow.edges, viewport,
         });
+        if (flow !== activeFlow || revision !== version) return true;
         validationIssues = res.validation?.issues || [];
         isDirty = false;
-        if (res.flow) {
-          flows = flows.map((f) => (f.id === res.flow.id ? res.flow : f));
-        }
         const hasErrors = res.validation?.ok === false;
-        setSaveStatus(hasErrors ? "Fehler prüfen" : "Gespeichert", hasErrors ? "meta-warn" : "meta-ok");
+        if (res.flow) {
+          const changed = flow.enabled !== res.flow.enabled;
+          flow.enabled = res.flow.enabled;
+          flow.viewport = res.flow.viewport;
+          flows = flows.map((f) => f.id === flow.id ? flow : f);
+          if (changed) paint();
+        }
+        setSaveStatus(hasErrors ? "Pausiert · Fehler prüfen" : "Gespeichert", hasErrors ? "meta-warn" : "meta-ok");
         paintStatusBanner();
-        if (!silent) toast(hasErrors ? "Flow gespeichert (bitte Fehler prüfen)." : "Flow gespeichert.", hasErrors ? "warn" : "success");
-        return !hasErrors || silent;
+        if (!silent) toast(hasErrors ? "Flow gespeichert und pausiert. Bitte Fehler prüfen." : "Flow gespeichert.", hasErrors ? "warn" : "success");
+        return true;
       } catch (err) {
         setSaveStatus("Speicherfehler", "meta-warn");
         toast(err.message || "Speichern fehlgeschlagen.", "error");
@@ -413,9 +434,62 @@
       }
     }
 
+    async function flushEdits() {
+      const flow = activeFlow;
+      while (isDirty || saving) {
+        if (!await persistFlow() || activeFlow !== flow) return false;
+      }
+      return true;
+    }
+
+    async function setEnabled() {
+      const flow = activeFlow;
+      if (!flow || !await flushEdits() || flow !== activeFlow) return;
+      const enabled = !flow.enabled;
+      try {
+        const res = await api(`/api/flows/${flow.id}`, "PUT", { enabled });
+        if (flow !== activeFlow) return;
+        flow.enabled = res.flow.enabled;
+        validationIssues = res.validation?.issues || [];
+        paint();
+        if (enabled && !flow.enabled) toast("Bitte vor dem Aktivieren die Flow-Fehler beheben.", "error");
+        else toast(enabled ? "Flow aktiviert." : "Flow pausiert.", "success");
+      } catch (err) {
+        toast(err.message || "Status konnte nicht geändert werden.", "error");
+      }
+    }
+
+    async function runFlow(dryRun) {
+      const flow = activeFlow;
+      if (!flow || executing) return;
+      executing = true;
+      try {
+        if (!await flushEdits() || flow !== activeFlow) return;
+        if (validationIssues.some((i) => i.level === "error")) {
+          toast("Bitte zuerst die Flow-Fehler beheben.", "error");
+          return;
+        }
+        const res = await api(`/api/flows/${flow.id}/run`, "POST", { dry_run: dryRun });
+        if (flow !== activeFlow) return;
+        lastTraceList = res.trace || [];
+        lastTrace = new Map(lastTraceList.map((t) => [t.node_id, t]));
+        lastTriggeredNodeId = [...lastTraceList].reverse().find((t) => t.active)?.node_id || null;
+        showTraceDrawer = true;
+        const message = dryRun ? "Simulation abgeschlossen." : `Flow ausgeführt (${res.executed_outputs} Ausgang/Ausgänge).`;
+        toast(res.ok ? message : "Flow mit Fehlern ausgeführt.", res.ok ? "success" : "error");
+        paintCanvas();
+        paintTraceDrawer();
+      } catch (err) {
+        toast(err.message || "Ausführung fehlgeschlagen.", "error");
+      } finally {
+        executing = false;
+      }
+    }
+
     async function switchFlow(nextId) {
-      if (activeFlow && isDirty) {
-        await persistFlow(true);
+      if (!await flushEdits()) {
+        paint();
+        return;
       }
       activeFlow = flows.find((f) => f.id === nextId) || null;
       selectedIds.clear();
@@ -431,7 +505,7 @@
     }
 
     async function createFlow(kind = kindDefault, seed = null) {
-      if (activeFlow && isDirty) await persistFlow(true);
+      if (!await flushEdits()) return;
       const label = seed?.name || (kind === "scene" ? "Neuer Szenen-Flow" : "Neuer Automations-Flow");
       const name = seed ? label : window.prompt("Name für den neuen Flow:", label);
       if (!name || !name.trim()) return;
@@ -458,7 +532,7 @@
 
     async function duplicateActiveFlow() {
       if (!activeFlow) return;
-      if (isDirty) await persistFlow(true);
+      if (!await flushEdits()) return;
       try {
         const res = await api(`/api/flows/${activeFlow.id}/duplicate`, "POST", { name: `${activeFlow.name} (Kopie)` });
         if (res.flow) {
@@ -478,10 +552,18 @@
       if (!activeFlow) return;
       const ok = window.confirm(`Flow „${activeFlow.name}“ wirklich löschen?`);
       if (!ok) return;
+      const flow = activeFlow;
+      clearTimeout(saveTimer);
       try {
-        await api(`/api/flows/${activeFlow.id}`, "DELETE");
-        flows = flows.filter((f) => f.id !== activeFlow.id);
+        if (saving) await saving;
+        if (flow !== activeFlow) return;
+        await api(`/api/flows/${flow.id}`, "DELETE");
+        flows = flows.filter((f) => f.id !== flow.id);
+        if (flow !== activeFlow) return;
         activeFlow = flows[0] || null;
+        viewport = activeFlow?.viewport ? { ...activeFlow.viewport } : { x: 20, y: 20, zoom: 1 };
+        validationIssues = [];
+        selectedEdgeId = null;
         selectedIds.clear();
         lastTrace.clear();
         lastTraceList = [];
@@ -547,6 +629,7 @@
               onclick: async () => {
                 try {
                   const parsed = JSON.parse(area.value);
+                  if (!await flushEdits()) return;
                   const res = await api("/api/flows/import", "POST", parsed);
                   if (res.flow) {
                     flows.unshift(res.flow);
@@ -1364,7 +1447,10 @@
         );
       const deviceSelect = (key, list, label = "Gerät") =>
         h("label", {}, label,
-          h("select", { onchange: (e) => upd(key, e.target.value ? Number(e.target.value) : null, true) },
+          h("select", { onchange: (e) => {
+            if (key === "device_id" && "pin" in cfg) cfg.pin = null;
+            upd(key, e.target.value ? Number(e.target.value) : null, true);
+          } },
             h("option", { value: "" }, "— wählen —"),
             list.map((d) => h("option", { value: String(d.id), selected: Number(cfg[key]) === d.id }, d.board_id ? `${d.name} (${d.board_id})` : d.name)),
           ),
@@ -1387,12 +1473,13 @@
 
       if (node.type === "in_pin" || node.type === "out_pin_set" || node.type === "out_pin_reset") {
         fields.push(deviceSelect("device_id", mcuDevices, "Microcontroller"));
-        const pins = await getPinsForDevice(Number(cfg.device_id));
+        const available = await getPinsForDevice(Number(cfg.device_id));
+        const pins = node.type === "in_pin" ? available : available.filter(p => p.output);
         fields.push(h("label", {}, "Pin", h("select", {
           onchange: (e) => upd("pin", e.target.value === "" ? null : Number(e.target.value), true),
         },
-          h("option", { value: "" }, pins.length ? "— Pin wählen —" : "Erst Microcontroller wählen"),
-          pins.map((p) => h("option", { value: String(p.pin), selected: Number(cfg.pin) === p.pin }, `Pin ${p.pin} · ${p.label} [${p.kind}]`)),
+          h("option", { value: "" }, pins.length ? "— Pin wählen —" : cfg.device_id && node.type !== "in_pin" ? "Zuerst einen Ausgang konfigurieren" : "Erst Microcontroller wählen"),
+          pins.map((p) => h("option", { value: String(p.pin), selected: cfg.pin != null && Number(cfg.pin) === p.pin }, `Pin ${p.pin} · ${p.label} [${p.kind}]`)),
         )));
         if (node.type === "in_pin") {
           fields.push(h("label", {}, "Modus", h("select", { onchange: (e) => upd("mode", e.target.value, true) },
@@ -1585,12 +1672,13 @@
         fields.push(h("label", {}, "Von (HH:MM)", h("input", { value: cfg.after_hhmm || "07:00", oninput: (e) => upd("after_hhmm", e.target.value) })));
         fields.push(h("label", {}, "Bis (HH:MM)", h("input", { value: cfg.before_hhmm || "22:00", oninput: (e) => upd("before_hhmm", e.target.value) })));
       }
-      if (node.type === "time_weekdays") {
-        const curDays = new Set(Array.isArray(cfg.weekdays) ? cfg.weekdays.map(Number) : [1, 2, 3, 4, 5]);
+      if (node.type === "time_weekdays" || node.type === "in_schedule") {
+        const curDays = new Set(Array.isArray(cfg.weekdays) ? cfg.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6]);
         fields.push(h("div", { class: "fe-weekdays-row" }, WEEKDAY_SHORT.map((lbl, idx) =>
           h("button", {
             type: "button",
             class: "sm " + (curDays.has(idx) ? "primary" : "ghost"),
+            "aria-pressed": String(curDays.has(idx)),
             onclick: () => {
               if (curDays.has(idx)) curDays.delete(idx);
               else curDays.add(idx);
@@ -1707,10 +1795,11 @@
     }
 
     const onFlowKeydown = (e) => {
-      if (!root.isConnected) {
+      if (!root.isConnected || !root.contains(saveStatusEl)) {
         window.removeEventListener("keydown", onFlowKeydown);
         return;
       }
+      if (e.defaultPrevented || document.querySelector("dialog[open], #settingsOverlay:not([hidden])")) return;
       const t = e.target;
       if (t) {
         const tag = String(t.tagName || "").toLowerCase();
@@ -1941,41 +2030,15 @@
               showAdv ? h("button", { type: "button", class: "sm ghost", title: "Importieren", onclick: openImportDialog }, "Import") : null,
               showAdv && activeFlow ? h("button", { type: "button", class: "sm ghost danger", title: "Flow löschen", onclick: deleteActiveFlow }, "Löschen") : null,
               activeFlow ? h("button", {
-                type: "button",
-                class: "sm",
-                onclick: async () => {
-                  const saved = await persistFlow(true);
-                  if (!saved) {
-                    toast("Bitte erst Speicherfehler beheben.", "error");
-                    return;
-                  }
-                  const res = await api(`/api/flows/${activeFlow.id}/run`, "POST", { dry_run: true });
-                  lastTraceList = res.trace || [];
-                  lastTrace = new Map(lastTraceList.map((t) => [t.node_id, t]));
-                  const lastActive = [...lastTraceList].reverse().find((t) => t.active);
-                  lastTriggeredNodeId = lastActive?.node_id || null;
-                  showTraceDrawer = true;
-                  toast("Testlauf (Simulation) abgeschlossen.", "success");
-                  paintCanvas();
-                  paintTraceDrawer();
-                },
+                type: "button", class: "sm", onclick: setEnabled,
+                title: "Automatische Auslösung ein- oder ausschalten. Manuelle Läufe bleiben möglich.",
+              }, activeFlow.enabled ? "Pausieren" : "Aktivieren") : null,
+              activeFlow ? h("button", {
+                type: "button", class: "sm", onclick: () => runFlow(true),
+                title: "Simulieren, ohne Geräte oder gespeicherte Werte zu ändern",
               }, "Testen") : null,
               activeFlow ? h("button", {
-                type: "button",
-                class: "sm primary",
-                onclick: async () => {
-                  const saved = await persistFlow(false);
-                  if (!saved) return;
-                  const res = await api(`/api/flows/${activeFlow.id}/run`, "POST", { dry_run: false });
-                  lastTraceList = res.trace || [];
-                  lastTrace = new Map(lastTraceList.map((t) => [t.node_id, t]));
-                  const lastActive = [...lastTraceList].reverse().find((t) => t.active);
-                  lastTriggeredNodeId = lastActive?.node_id || null;
-                  showTraceDrawer = true;
-                  toast(res.ok ? `Flow ausgeführt (${res.executed_outputs} Ausgang/Ausgänge).` : "Flow mit Fehlern ausgeführt.", res.ok ? "success" : "error");
-                  paintCanvas();
-                  paintTraceDrawer();
-                },
+                type: "button", class: "sm primary", onclick: () => runFlow(false),
               }, svgIcon("play", 14), "Ausführen") : null,
             ),
           ),

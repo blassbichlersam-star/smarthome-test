@@ -14,7 +14,7 @@ const DEFAULT_TEST_KEY = process.env.SMARTHOME_TEST_API_KEY || "smarthome-local-
 const bridge = new TestBridgeClient(DEFAULT_TARGET_URL, DEFAULT_TEST_KEY);
 const bleSim = new BleSimulatorManager();
 const mcuSim = new McuSimulatorManager();
-const presets = new PresetStore();
+const presets = new PresetStore(path.resolve(process.env.TEST_SUITE_DATA_DIR || "test-suite/data", "presets"));
 
 let managedProc: ChildProcess | null = null;
 let managedLogTail: string[] = [];
@@ -38,7 +38,18 @@ process.on("SIGTERM", () => {
   process.exit(0);
 });
 
+function switchTarget(url: string, key: string) {
+  bridge.setTarget(url, key);
+  for (const dev of mcuSim.list()) {
+    mcuSim.disconnectSocket(dev.id);
+    delete dev.device_token;
+    delete dev.smarthome_device_id;
+  }
+  for (const dev of bleSim.list()) bleSim.stopAutoStream(dev.address);
+}
+
 const app = express();
+app.set("json replacer", (key: string, value: unknown) => key === "device_token" ? undefined : value);
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/api/sim/status", async (_req: Request, res: Response) => {
@@ -67,7 +78,7 @@ app.get("/api/sim/status", async (_req: Request, res: Response) => {
     .slice(0, 80);
 
   res.json({
-    target_url: bridge.targetUrl,
+    target_url: bridge.baseUrl,
     verified: bridge.verified,
     connection_error: connectionError,
     health,
@@ -86,7 +97,7 @@ app.post("/api/sim/target", async (req: Request, res: Response) => {
   const targetUrl = String(req.body?.target_url || DEFAULT_TARGET_URL).trim();
   const apiKey = String(req.body?.api_key || DEFAULT_TEST_KEY).trim();
   try {
-    bridge.setTarget(targetUrl, apiKey);
+    switchTarget(targetUrl, apiKey);
     const health = await bridge.verifyTestTarget();
     await bleSim.syncAll(bridge);
     await mcuSim.syncAll(bridge);
@@ -98,10 +109,14 @@ app.post("/api/sim/target", async (req: Request, res: Response) => {
 
 app.post("/api/sim/instance/start", async (req: Request, res: Response) => {
   if (managedProc && !managedProc.killed) {
-    res.json({ ok: true, alreadyRunning: true, url: "http://127.0.0.1:3001" });
+    res.json({ ok: true, alreadyRunning: true, url: bridge.baseUrl });
     return;
   }
-  const testPort = Number(req.body?.port || 3001);
+  const testPort = Number(req.body?.port ?? 3001);
+  if (!Number.isInteger(testPort) || testPort < 1 || testPort > 65535 || testPort === PORT) {
+    res.status(400).json({ detail: "Bitte einen freien Port zwischen 1 und 65535 wählen." });
+    return;
+  }
   if (testPort === 3000) {
     res.status(400).json({ detail: "Port 3000 ist für das Produktivsystem reserviert. Bitte z. B. Port 3001 verwenden." });
     return;
@@ -110,14 +125,15 @@ app.post("/api/sim/instance/start", async (req: Request, res: Response) => {
   const adminPw = String(req.body?.admin_password || "TestAdminPass!2026").trim();
 
   managedLogTail = [];
-  const child = spawn("npx", ["tsx", "server/index.ts"], {
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
     env: {
       ...process.env,
-      PORT: String(testPort),
-      HOST: "127.0.0.1",
+      SMARTHOME_PORT: String(testPort),
+      SMARTHOME_HTTPS_PORT: "0",
+      SMARTHOME_HOST: "127.0.0.1",
       SMARTHOME_INSTANCE: "test",
-      SMARTHOME_DATA_DIR: path.resolve(process.cwd(), "data", "test"),
+      SMARTHOME_DATA_DIR: path.resolve(process.env.TEST_SUITE_DATA_DIR || "data", "test"),
       SMARTHOME_TEST_API_KEY: apiKey,
       SMARTHOME_ADMIN_PASSWORD: adminPw,
     },
@@ -134,25 +150,30 @@ app.post("/api/sim/instance/start", async (req: Request, res: Response) => {
   child.stdout?.on("data", pushLog);
   child.stderr?.on("data", pushLog);
   child.on("exit", () => {
-    if (managedProc === child) managedProc = null;
+    if (managedProc === child) {
+      managedProc = null;
+      if (bridge.baseUrl === targetUrl) bridge.reset();
+    }
   });
 
   const targetUrl = `http://127.0.0.1:${testPort}`;
-  bridge.setTarget(targetUrl, apiKey);
+  switchTarget(targetUrl, apiKey);
 
   // Poll briefly until ready
   let ready = false;
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 250));
+    if (managedProc !== child || bridge.baseUrl !== targetUrl) break;
     try {
       await bridge.verifyTestTarget();
-      ready = true;
+      ready = managedProc === child && bridge.baseUrl === targetUrl;
       break;
     } catch {
       // retry
     }
   }
   if (!ready) {
+    if (managedProc === child) stopManagedInstance();
     res.status(500).json({ detail: "Test-Instanz konnte nicht rechtzeitig gestartet werden.", logs: managedLogTail });
     return;
   }
@@ -164,8 +185,7 @@ app.post("/api/sim/instance/start", async (req: Request, res: Response) => {
 
 app.post("/api/sim/instance/stop", (_req: Request, res: Response) => {
   stopManagedInstance();
-  bridge.verified = false;
-  bridge.lastHealth = null;
+  bridge.reset();
   res.json({ ok: true });
 });
 

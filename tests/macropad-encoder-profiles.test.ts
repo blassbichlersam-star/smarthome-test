@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -213,37 +213,13 @@ test("Firmware builder emits per-profile encoder rules for PC HID and SmartHome"
 });
 
 test("SmartHome server executes per-profile encoder_function events with live bundle updates", async () => {
-  const port = 37000 + Math.floor(Math.random() * 9000);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-enc-prof-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      SMARTHOME_DATA_DIR: dataDir,
-      SMARTHOME_ADMIN_PASSWORD: "EncTestAdminPass!2026",
-    },
-    stdio: "ignore",
+  const { proc, baseUrl, port } = await spawnTestServer({
+    ...process.env,
+    SMARTHOME_DATA_DIR: dataDir,
+    SMARTHOME_ADMIN_PASSWORD: "EncTestAdminPass!2026",
   });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
   try {
-    let ready = false;
-    for (let i = 0; i < 60; i++) {
-      await new Promise((r) => setTimeout(r, 200));
-      try {
-        const r = await fetch(`${baseUrl}/api/health`);
-        if (r.ok) {
-          ready = true;
-          break;
-        }
-      } catch {
-        // retry
-      }
-    }
-    assert.equal(ready, true, "Server failed to start");
 
     const loginRes = await fetch(`${baseUrl}/api/login`, {
       method: "POST",

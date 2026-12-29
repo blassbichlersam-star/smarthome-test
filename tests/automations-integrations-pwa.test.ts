@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -12,36 +12,12 @@ import { NotificationManager } from "../server/notifications.js";
 import { Store } from "../server/store.js";
 
 async function startServer(envOverrides: Record<string, string>) {
-  const port = 35000 + Math.floor(Math.random() * 10000);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-auto-test-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      SMARTHOME_DATA_DIR: dataDir,
-      ...envOverrides,
-    },
-    stdio: "ignore",
+  const { proc, baseUrl, port } = await spawnTestServer({
+    ...process.env,
+    SMARTHOME_DATA_DIR: dataDir,
+    ...envOverrides,
   });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 35; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const r = await fetch(`${baseUrl}/api/health`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {
-      // retry
-    }
-  }
-  assert.equal(ready, true, `Server failed to start on ${baseUrl}`);
 
   return {
     baseUrl,
@@ -207,7 +183,9 @@ test("Third-party device probe detects Shelly and WLED JSON endpoints", async ()
 });
 
 test("Server serves /api/health, /install.sh (with shared & NODE_ENV=production), PWA manifest, service worker, and valid PNG icons", async () => {
+  const bundleUrl = "https://example.org/archive?name=Sam's&v=$1";
   const srv = await startServer({
+    SMARTHOME_PUBLIC_BUNDLE_URL: bundleUrl,
     NODE_ENV: "production",
     SMARTHOME_ADMIN_PASSWORD: "AdminSuperSafePassword!2026",
   });
@@ -221,6 +199,7 @@ test("Server serves /api/health, /install.sh (with shared & NODE_ENV=production)
     const instRes = await fetch(`${srv.baseUrl}/install.sh`);
     assert.equal(instRes.status, 200);
     const instText = await instRes.text();
+    assert.ok(instText.includes("DEFAULT_BUNDLE_URL='https://example.org/archive?name=Sam'\\''s&v=$1'"));
     assert.ok(instText.includes("shared"), "install.sh must copy shared/");
     assert.ok(instText.includes("NODE_ENV=production"), "install.sh must set NODE_ENV=production");
     assert.ok(instText.includes("openssl"), "install.sh must auto-generate TLS cert with openssl");

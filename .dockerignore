@@ -7,3 +7,11 @@ coverage
 *.log
 dist-macropad/*.exe
 dist-macropad/*linux*
+.env.*
+!.env.example
+*.key
+*.pem
+*.sqlite*
+.secret.key
+test-suite/data
+public/assets/aistudio/

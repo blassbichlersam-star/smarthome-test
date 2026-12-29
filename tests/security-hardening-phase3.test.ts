@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -10,12 +10,9 @@ import { compareValue } from "../server/automations.js";
 import { resolveAndValidateOutboundUrl, safeOutboundFetch, validateOutboundUrl } from "../server/protocols/net-guard.js";
 
 async function startServer(envOverrides: Record<string, string>) {
-  const port = 37000 + Math.floor(Math.random() * 8000);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-sec-p3-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    PORT: String(port),
     HOST: "127.0.0.1",
     NODE_ENV: "production",
     SMARTHOME_DATA_DIR: dataDir,
@@ -25,27 +22,7 @@ async function startServer(envOverrides: Record<string, string>) {
   // Ensure Cloud Run env doesn't implicitly turn trust proxy on during local tests unless explicitly requested
   if (!("K_SERVICE" in envOverrides)) delete env.K_SERVICE;
 
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env,
-    stdio: "ignore",
-  });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 40; i++) {
-    await new Promise((r) => setTimeout(r, 150));
-    try {
-      const r = await fetch(`${baseUrl}/api/health`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {
-      // retry
-    }
-  }
-  assert.equal(ready, true, `Server failed to start on ${baseUrl}`);
+  const { proc, baseUrl, port } = await spawnTestServer(env);
 
   return {
     baseUrl,

@@ -4,14 +4,14 @@ set -euo pipefail
 # Smarthome Linux-Server-Installer
 # Verwendung:
 #   curl -fsSL <SERVER-URL>/install.sh | sudo bash
-#   curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome-test/main/install.sh | sudo bash
 
-DEFAULT_BUNDLE_URL="__SMARTHOME_DEFAULT_BUNDLE_URL__"
+DEFAULT_BUNDLE_URL='__SMARTHOME_DEFAULT_BUNDLE_URL__'
 case "$DEFAULT_BUNDLE_URL" in
   __SMARTHOME_*) DEFAULT_BUNDLE_URL="" ;;
 esac
 
-REPO_URL="${SMARTHOME_REPO:-https://github.com/blassbichlersam-star/smarthome.git}"
+REPO_URL="${SMARTHOME_REPO:-https://github.com/blassbichlersam-star/smarthome-test.git}"
 BRANCH="${SMARTHOME_BRANCH:-main}"
 REF="${SMARTHOME_REF:-}"
 BUNDLE_URL="${SMARTHOME_BUNDLE_URL:-$DEFAULT_BUNDLE_URL}"
@@ -52,7 +52,7 @@ Optionen:
   --admin-password <pw>      Optional: Admin-Passwort (>= 10 Zeichen) vorab setzen
   --bundle-url <url>         Tarball-URL für direkte Installation
   --sha256 <hex>             Erwartete SHA-256-Prüfsumme für Bundle/Archiv (64 Hex-Zeichen)
-  --repo <git-url>           Git-Repository (Standard: blassbichlersam-star/smarthome)
+  --repo <git-url>           Git-Repository (Standard: blassbichlersam-star/smarthome-test)
   --branch <branch>          Git-Branch (Standard: main)
   --ref <tag|commit>         Fester Release-Tag oder Commit-SHA (empfohlen statt main)
   --no-service               Keinen systemd-Dienst einrichten
@@ -508,21 +508,10 @@ fi
 
 log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
 HOST_NODE_ARCH="$(node -e 'process.stdout.write(process.arch)')"
-LOCK_SUPPORTS_ARCH=0
-if run_root test -f "$INSTALL_DIR/package-lock.json" && run_root grep -q "\"@typescript/typescript-linux-${HOST_NODE_ARCH}\"" "$INSTALL_DIR/package-lock.json"; then
-  LOCK_SUPPORTS_ARCH=1
-fi
-
-if [ "$LOCK_SUPPORTS_ARCH" -eq 1 ]; then
+if run_root test -f "$INSTALL_DIR/package-lock.json"; then
   run_root npm --prefix "$INSTALL_DIR" ci --omit=dev --no-audit --no-fund
 else
-  if run_root test -f "$INSTALL_DIR/package-lock.json" || run_root test -f "$INSTALL_DIR/node_modules/.package-lock.json"; then
-    log "Architektur '$HOST_NODE_ARCH' nicht im Lockfile – installiere plattformspezifische Pakete..."
-    run_root rm -f "$INSTALL_DIR/package-lock.json" "$INSTALL_DIR/node_modules/.package-lock.json"
-  fi
-  if ! run_root test -d "$INSTALL_DIR/node_modules/@typescript/typescript-linux-${HOST_NODE_ARCH}"; then
-    run_root rm -rf "$INSTALL_DIR/node_modules/typescript" "$INSTALL_DIR/node_modules/@typescript"
-  fi
+  warn "Kein Lockfile im Installationspaket. Abhängigkeiten werden neu aufgelöst."
   run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-package-lock --no-audit --no-fund
 fi
 
@@ -579,7 +568,7 @@ Environment=NODE_ENV=production
 Environment=TZ=${TZ:-Europe/Berlin}
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-${ENV_FILE}
-ExecStart=${NODE_BIN} ${INSTALL_DIR}/node_modules/.bin/tsx ${INSTALL_DIR}/server/index.ts
+ExecStart=${NODE_BIN} --import tsx ${INSTALL_DIR}/server/index.ts
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

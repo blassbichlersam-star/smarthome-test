@@ -223,7 +223,7 @@ function renderMcuDevices() {
         </div>
         <div class="sim-controls">
           <input data-mcu-did="${esc(m.id)}" placeholder="SmartHome Device-ID" value="${esc(m.smarthome_device_id || "")}" style="width:130px" />
-          <input data-mcu-tok="${esc(m.id)}" placeholder="Device-Token (id.secret)" value="${esc(m.device_token || "")}" style="flex:1;min-width:170px" />
+          <input type="password" autocomplete="off" data-mcu-tok="${esc(m.id)}" placeholder="Device-Token (id.secret)" style="flex:1;min-width:170px" />
           ${
             m.ws_connected
               ? `<button class="btn small warn" data-mcu-ws-disc="${esc(m.id)}">WS Trennen</button>`

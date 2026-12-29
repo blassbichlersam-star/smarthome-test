@@ -29,7 +29,10 @@ export class PresetStore {
       if (!file.endsWith(".json")) continue;
       try {
         const parsed = JSON.parse(fs.readFileSync(path.join(this.dir, file), "utf8")) as SavedTestPreset;
-        if (parsed?.id) this.items.set(parsed.id, parsed);
+        if (!/^preset_[a-f0-9]{12}$/.test(parsed?.id) || file !== parsed.id + ".json") continue;
+        if (!Array.isArray(parsed.bleDevices) || !Array.isArray(parsed.mcuDevices)) continue;
+        for (const device of parsed.mcuDevices) delete device.device_token;
+        this.items.set(parsed.id, parsed);
       } catch {
         // ignore invalid preset files
       }
@@ -42,6 +45,12 @@ export class PresetStore {
 
   get(id: string): SavedTestPreset | undefined {
     return this.items.get(id);
+  }
+
+  deleteCustom(id: string): boolean {
+    if (!this.items.has(id)) return false;
+    fs.rmSync(path.join(this.dir, `${id}.json`), { force: true });
+    return this.items.delete(id);
   }
 
   saveCustom(
@@ -59,8 +68,9 @@ export class PresetStore {
       mcuDevices: structuredClone(mcuDevices),
       createdAt: new Date().toISOString(),
     };
+    for (const device of preset.mcuDevices) delete device.device_token;
+    fs.writeFileSync(path.join(this.dir, `${id}.json`), JSON.stringify(preset, null, 2), { mode: 0o600, flag: "wx" });
     this.items.set(id, preset);
-    fs.writeFileSync(path.join(this.dir, `${id}.json`), JSON.stringify(preset, null, 2), "utf8");
     return preset;
   }
 }

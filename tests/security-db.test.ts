@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,36 +10,12 @@ import { SecretVault } from "../server/crypto.js";
 import { Store } from "../server/store.js";
 
 async function startServer(envOverrides: Record<string, string>) {
-  const port = 34000 + Math.floor(Math.random() * 10000);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-sec-test-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      SMARTHOME_DATA_DIR: dataDir,
-      ...envOverrides,
-    },
-    stdio: "ignore",
+  const { proc, baseUrl, port } = await spawnTestServer({
+    ...process.env,
+    SMARTHOME_DATA_DIR: dataDir,
+    ...envOverrides,
   });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 35; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const r = await fetch(`${baseUrl}/api/health`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {
-      // retry
-    }
-  }
-  assert.equal(ready, true, `Server failed to start on ${baseUrl}`);
 
   return {
     baseUrl,

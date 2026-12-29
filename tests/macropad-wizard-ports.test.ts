@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
+import { spawnTestServer } from "./server-process.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -32,39 +32,15 @@ import { TestBridgeClient } from "../test-suite/bridge-client.js";
 import { McuSimulatorManager } from "../test-suite/simulators/mcu-sim.js";
 
 async function startServer(testKey: string) {
-  const port = 35000 + Math.floor(Math.random() * 9000);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-wizard-test-"));
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: "127.0.0.1",
-      SMARTHOME_INSTANCE: "test",
-      SMARTHOME_DATA_DIR: dataDir,
-      SMARTHOME_ADMIN_PASSWORD: "TestAdminPassword!2026",
-      SMARTHOME_TEST_API_KEY: testKey,
-      SMARTHOME_MEMORY_ONLY: "1",
-    },
-    stdio: "ignore",
+  const { proc, baseUrl, port } = await spawnTestServer({
+    ...process.env,
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_DATA_DIR: dataDir,
+    SMARTHOME_ADMIN_PASSWORD: "TestAdminPassword!2026",
+    SMARTHOME_TEST_API_KEY: testKey,
+    SMARTHOME_MEMORY_ONLY: "1",
   });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 35; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const r = await fetch(`${baseUrl}/api/auth/config`);
-      if (r.ok) {
-        ready = true;
-        break;
-      }
-    } catch {
-      // retry
-    }
-  }
-  assert.equal(ready, true, `Server failed to start on ${baseUrl}`);
 
   return {
     baseUrl,
