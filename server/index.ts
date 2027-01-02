@@ -385,7 +385,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     const isTestBridgeRoute = IS_TEST_INSTANCE && req.path.startsWith("/api/test-bridge/");
     const hasPluginKeyHeader = req.path.startsWith("/api/plugins/macropad/") && Boolean(req.headers["x-macropad-plugin-key"]);
     const isStudioPairingInit = req.path === "/api/plugins/macropad/pairing-request" && !req.cookies?.sid;
-    if (!isTestBridgeRoute && !hasPluginKeyHeader && !isStudioPairingInit && !isAllowedOrigin(req)) {
+    if (!isTestBridgeRoute && !hasPluginKeyHeader && !isStudioPairingInit && !(req.path.startsWith("/api/homarr/") && /^Bearer [a-f0-9]{64}$/i.test(String(req.headers.authorization || ""))) && !isAllowedOrigin(req)) {
       res.status(403).json({ detail: "Ungültiger Ursprung." });
       return;
     }
@@ -1995,6 +1995,50 @@ app.delete("/api/admin/bundles/:bid", (req: Request, res: Response) => {
   store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "bundle.deleted", target_type: "bundle", target_id: String(bid), details: { name: existing.name }, ip: req.ip || null });
   hub.refresh();
   res.json({ ok: true });
+});
+
+// Homarr integration: explicit class allowlist and independently revocable credentials.
+let homarrConfig: { hash: string; types: string[]; owner: number } | null = null;
+app.get("/api/admin/homarr", (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ enabled: !!homarrConfig, types: homarrConfig?.types || [], available: [...new Set(Array.from(store.bundles.values()).map(b => b.type))] });
+});
+app.post("/api/admin/homarr", (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  if (req.body?.enabled === false) { homarrConfig = null; res.json({ enabled: false }); return; }
+  const available = new Set<string>(Array.from(store.bundles.values()).map(b => b.type));
+  const types = req.body?.types;
+  if (!Array.isArray(types) || !types.length || !types.every(t => typeof t === "string" && available.has(t))) {
+    res.status(400).json({ detail: "Select valid device classes." }); return;
+  }
+  const token = crypto.randomBytes(32).toString("hex");
+  homarrConfig = { hash: crypto.createHash("sha256").update(token).digest("hex"), types: [...new Set<string>(types)], owner: admin.id };
+  res.json({ enabled: true, token, types: homarrConfig.types });
+});
+function homarrAuthorized(req: Request, res: Response) {
+  const token = String(req.headers.authorization || "").replace(/^Bearer /i, "");
+  const config = homarrConfig;
+  if (!config || !safeTimingEqual(crypto.createHash("sha256").update(token).digest("hex"), config.hash)) {
+    res.status(401).json({ detail: "Invalid Homarr token." }); return null;
+  }
+  return config;
+}
+app.get("/api/homarr/devices", (req, res) => {
+  const config = homarrAuthorized(req, res);
+  if (!config) return;
+  res.json({ devices: Array.from(store.bundles.values()).filter(b => config.types.includes(b.type)).map(b => {
+    const v = bundleView(b, 2);
+    return { id: v.id, name: v.name, type: v.type, state: v.state, online: v.online };
+  }) });
+});
+app.post("/api/homarr/devices/:bid/control", async (req, res) => {
+  const config = homarrAuthorized(req, res);
+  if (!config) return;
+  const b = store.bundles.get(Number(req.params.bid));
+  if (!b || !config.types.includes(b.type)) { res.status(404).json({ detail: "Device not shared." }); return; }
+  const result = await comms.executeBundleCommand({ bundle: b, value: req.body?.value, userId: config.owner, reqId: null });
+  res.status(result.ok ? 200 : 502).json({ ok: result.ok, detail: result.message, state: b.state });
 });
 
 app.post("/api/bundles/:bid/control", async (req: Request, res: Response) => {
