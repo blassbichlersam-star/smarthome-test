@@ -585,3 +585,9 @@ body {
     animation: none !important;
   }
 }
+
+/* Match Studio action placement and form footer conventions. */
+.svc-header-actions, .svc-footer-actions { margin-inline-start: auto; justify-content: flex-end; flex-wrap: wrap; }
+.svc-header-actions .svc-btn, .svc-footer-actions .svc-btn { min-height: 36px; }
+.svc-btn:focus-visible, summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (max-width: 480px) { .svc-header { flex-wrap: wrap; } .svc-header-actions .svc-btn, .svc-footer-actions .svc-btn { min-height: 44px; } }
