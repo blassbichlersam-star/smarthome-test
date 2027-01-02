@@ -373,3 +373,10 @@ input:focus, select:focus {
   border-bottom: 1px solid #1b2230;
   padding-bottom: 3px;
 }
+
+/* Align global and contextual actions with the SmartHome interfaces. */
+.lab-conn-bar { margin-inline-start: auto; justify-content: flex-end; flex-wrap: wrap; }
+.panel-head > .row-actions { margin-inline-start: auto; justify-content: flex-end; }
+.sub-form > .row-actions { justify-content: flex-end; }
+.btn:focus-visible, summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (max-width: 760px) { .lab-top, .panel-head { flex-wrap: wrap; } .row-actions { flex-wrap: wrap; } .btn { min-height: 44px; } }
