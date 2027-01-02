@@ -1557,14 +1557,17 @@ function renderNav() {
   );
 }
 
-// --- Fixe Seitenoptionen unten rechts (Abschnitt 3) ---
+// Account and page actions in the top-right header.
 function renderOptionsDock() {
   const dock = $("#optionsDock");
+  if (!dock) return;
   if (!me || $("#app").hidden) {
     dock.hidden = true;
     return;
   }
   dock.hidden = false;
+  const header = $("#topbar");
+  if (header && dock.parentElement !== header) header.append(dock);
 
   const pageActions = [];
   if (view.type === "boards" && boardApi?.hasDevice()) {
@@ -1599,11 +1602,14 @@ function renderOptionsDock() {
     "button",
     {
       type: "button",
+      id: "accountOptionsButton",
+      "aria-label": "Optionen / Account options",
       "aria-expanded": String(optionsOpen),
-      "aria-controls": "optionsMenu",
+      ...(optionsOpen ? { "aria-controls": "optionsMenu" } : {}),
       onclick: () => {
         optionsOpen = !optionsOpen;
         renderOptionsDock();
+        $("#accountOptionsButton")?.focus();
       },
     },
     svgIcon("sliders", 17),
@@ -1627,6 +1633,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && optionsOpen) {
     optionsOpen = false;
     renderOptionsDock();
+    $("#accountOptionsButton")?.focus();
   }
 });
 
